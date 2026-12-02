@@ -269,30 +269,33 @@ jobs:
               for c in children_of(go_reader):
                   collect(c)
 
-          def detach(parent, child):
-              ptr = transform_of(parent)
-              cid = transform_of(child).path_id
-              try:
-                  tree = ptr.read_typetree()
-                  before = len(tree['m_Children'])
-                  tree['m_Children'] = [c for c in tree['m_Children'] if c['m_PathID'] != cid]
-                  if len(tree['m_Children']) != before - 1:
-                      die('enfant non retire du Transform')
-                  ptr.save_typetree(tree)
-              except SystemExit:
-                  raise
-              except Exception:
-                  t = read_obj(ptr)
-                  before = len(t.m_Children)
-                  t.m_Children = [c for c in t.m_Children if deref(c).path_id != cid]
-                  if len(t.m_Children) != before - 1:
-                      die('enfant non retire du Transform (methode 2)')
-                  t.save()
-
+          pending = {}
           def remove(parent, child, label):
               print('  suppression :', label, '(pathID %d)' % child.path_id)
               collect(child)
-              detach(parent, child)
+              ptr = transform_of(parent)
+              ent = pending.setdefault(ptr.path_id, [ptr, set()])
+              ent[1].add(transform_of(child).path_id)
+
+          def flush_detach():
+              # un seul read/save par Transform parent (sinon la 2e ecriture ecrase la 1re)
+              for tpid, (ptr, cids) in pending.items():
+                  try:
+                      tree = ptr.read_typetree()
+                      before = len(tree['m_Children'])
+                      tree['m_Children'] = [c for c in tree['m_Children'] if c['m_PathID'] not in cids]
+                      if len(tree['m_Children']) != before - len(cids):
+                          die('enfants non retires du Transform %d' % tpid)
+                      ptr.save_typetree(tree)
+                  except SystemExit:
+                      raise
+                  except Exception:
+                      t = read_obj(ptr)
+                      before = len(t.m_Children)
+                      t.m_Children = [c for c in t.m_Children if deref(c).path_id not in cids]
+                      if len(t.m_Children) != before - len(cids):
+                          die('enfants non retires du Transform %d (methode 2)' % tpid)
+                      t.save()
 
           kids = {}
           for c in children_of(go_chunk):
@@ -326,6 +329,7 @@ jobs:
           if n_ground == 0:
               die('aucun "ground" trouve')
           print('  %d "ground" traites, %d objets a supprimer' % (n_ground, len(dead)))
+          flush_detach()
 
           # ---------- 2) donnees des 4 scripts ----------
           def set_raw(reader, data):
