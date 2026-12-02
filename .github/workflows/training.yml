@@ -29,6 +29,14 @@ jobs:
             URL="$IPA_URL"
             case "$URL" in
               *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+              *mediafire.com/*)
+                echo "MediaFire detecte : recherche du lien direct"
+                curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" "$URL" -o page.html
+                D=$(grep -oE 'data-scrambled-url="[^"]+"' page.html | head -1 | sed -E 's/.*="([^"]+)"/\1/' | base64 -d 2>/dev/null || true)
+                [ -z "$D" ] && D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"'"'"' <>]+' page.html | head -1)
+                if [ -z "$D" ]; then echo "Lien MediaFire non resolu (debut de la page ci-dessous). Utilise une Release GitHub ou Dropbox."; head -c 400 page.html; echo; exit 1; fi
+                echo "Lien direct MediaFire trouve : ${D%%\?*}"
+                URL="$D" ;;
             esac
             echo "Telechargement depuis : ${URL%%\?*}"
             curl -L --fail -A "Mozilla/5.0" -o game.ipa "$URL"
