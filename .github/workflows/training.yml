@@ -177,17 +177,47 @@ jobs:
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
-          member = base + 'Data/resources.assets'
-          if member not in z.namelist():
-              die('resources.assets introuvable dans l\'IPA')
+          names = z.namelist()
+          member_direct = base + 'Data/resources.assets'
+          member_bundle = base + 'Data/data.unity3d'
+          if member_direct in names:
+              member = member_direct
+              in_bundle = False
+          elif member_bundle in names:
+              member = member_bundle
+              in_bundle = True
+          else:
+              die('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
+          print('mode :', 'resources.assets DANS data.unity3d' if in_bundle else 'resources.assets direct')
           os.makedirs('tm', exist_ok=True)
           z.extract(member, 'tm')
           path = os.path.join('tm', member)
 
+          def pick_resources(env_):
+              cands = [a for a in (getattr(env_, 'assets', None) or []) if hasattr(a, 'objects')]
+              if not in_bundle:
+                  return cands[0] if cands else getattr(env_, 'file', None)
+              print('  fichiers dans data.unity3d :', [str(getattr(a, 'name', '?')) for a in cands])
+              for a in cands:
+                  if str(getattr(a, 'name', '') or '').endswith('resources.assets'):
+                      return a
+              # secours : le fichier qui contient l'objet DefaultRoute (pathID 9417)
+              for a in cands:
+                  try:
+                      r = a.objects.get(9417)
+                      if r is not None and r.type.name == 'GameObject' and r.peek_name() == 'DefaultRoute':
+                          return a
+                  except Exception:
+                      pass
+              return None
+
           env = UnityPy.load(path)
-          af = env.assets[0] if getattr(env, 'assets', None) else getattr(env, 'file', None)
+          af = pick_resources(env)
           if af is None or not hasattr(af, 'objects'):
-              die('impossible d\'ouvrir resources.assets avec UnityPy')
+              die('resources.assets introuvable / illisible' + (' dans data.unity3d' if in_bundle else ''))
+          bundle = getattr(env, 'file', None)
+          if in_bundle and (bundle is None or not hasattr(bundle, 'save')):
+              die('data.unity3d ouvert mais pas comme bundle (impossible de le reecrire)')
           objs = af.objects
           n_before = len(objs)
           print('resources.assets :', n_before, 'objets')
@@ -423,17 +453,27 @@ jobs:
               if pid not in objs:
                   die('objet %d deja absent' % pid)
               del objs[pid]
-          data = af.save()
+          if in_bundle:
+              try:
+                  data = bundle.save(packer='original')
+              except Exception as e:
+                  print('  packer original refuse (%r), essai lz4' % (e,))
+                  data = bundle.save(packer='lz4')
+          else:
+              data = af.save()
+          data = bytes(data)
           orig_size = os.path.getsize(path)
           print('resources.assets : %d -> %d octets' % (orig_size, len(data)))
-          if len(data) < orig_size * 0.5 or len(data) > orig_size * 1.5:
+          if len(data) < orig_size * 0.5 or len(data) > orig_size * (4.0 if in_bundle else 1.5):
               die('taille du fichier resultat anormale')
           out_path = os.path.join('tm', 'resources_new.assets')
           open(out_path, 'wb').write(data)
 
           # ---------- 4) relecture de controle ----------
           env2 = UnityPy.load(out_path)
-          af2 = env2.assets[0] if getattr(env2, 'assets', None) else env2.file
+          af2 = pick_resources(env2)
+          if af2 is None:
+              die('controle : resources.assets introuvable dans le fichier regenere')
           if len(af2.objects) != n_before - len(dead):
               die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - len(dead)))
           print('controle : relecture OK, %d objets' % len(af2.objects))
