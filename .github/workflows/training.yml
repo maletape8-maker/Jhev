@@ -1,4 +1,4 @@
-name: Training map (IPA avec que des lignes de 3 pieces)
+name: Training map v2 (IPA modifie)
 on:
   workflow_dispatch:
     inputs:
@@ -50,7 +50,7 @@ jobs:
             echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip)."
             exit 1
           fi
-      - name: Training map (lignes de 3 pieces)
+      - name: Training map v2 (recette randomkzn)
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -139,7 +139,7 @@ jobs:
               return b''.join(out)
 
           # ---------- DefaultRoute ----------
-          def patch_default_route(b, group_pptr, copies=7):
+          def patch_default_route(b, group_pptrs):
               b = bytes(b)
               if len(b) != 228:
                   raise ValueError('DefaultRoute : taille %d (attendu 228)' % len(b))
@@ -147,24 +147,23 @@ jobs:
               if not (g(44) == 1 and g(64) == 0 and g(68) == 5 and g(132) == 0):
                   raise ValueError('DefaultRoute : structure inattendue')
               old_dist = g(136)
-              new = b[:68] + w_i32(copies) + w_pptr(group_pptr) * copies + b[132:136] + w_i32(0) + b[140:]
+              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(0) + b[140:]
               return new, old_dist, [struct.unpack_from('<iq', b, 72 + 12 * k) for k in range(5)]
 
           # ---------- RouteSection ----------
           def patch_section(b):
               b = bytearray(b)
-              if len(b) != 176:
-                  raise ValueError('RouteSection : taille %d (attendu 176)' % len(b))
+              if len(b) not in (160, 176):
+                  raise ValueError('RouteSection : taille %d (attendu 160 ou 176)' % len(b))
               old = struct.unpack_from('<i', b, 32)[0]
               struct.pack_into('<i', b, 32, 50)
               return bytes(b), old
 
-          # ===================== Training map : que des lignes de 3 pieces =====================
-          # Recette randomkzn sur resources.assets (route par defaut -> seulement routeChunk_default_bonus_long, variante "2")
+          # ===================== Training map v2 (recette randomkzn, 10 objets) =====================
           import UnityPy, zipfile, os, re, sys
 
           def die(msg):
-              sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec training_map = false pour fabriquer l\'IPA sans cette option.')
+              sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
 
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
@@ -256,11 +255,17 @@ jobs:
               die('objet %s introuvable' % name)
 
           go_route = find_go(9417, 'DefaultRoute')
-          go_group = find_go(7679, 'route_section_group_default_special')
-          go_section = find_go(5537, 'routeSection_default_bonus_long')
-          go_chunk = find_go(6206, 'routeChunk_default_bonus_long')
+          go_special = find_go(7679, 'route_section_group_default_special')
+          go_expert = find_go(7676, 'route_section_group_default_expert')
+          go_sec_short = find_go(5538, 'routeSection_default_bonus_short')
+          go_sec_long = find_go(5537, 'routeSection_default_bonus_long')
+          go_sec_1track = find_go(6164, 'route_section_default_short_1_track')
+          go_ch_long = find_go(6206, 'routeChunk_default_bonus_long')
+          go_ch_short = find_go(3916, 'routeChunk_default_bonus_short')
+          go_ch_1track = find_go(7965, 'routeChunk_default_short_1_track')
+          go_ch_comb = find_go(8901, 'routeChunk_default_short_train_tops_moving_combined')
 
-          # ---------- 1) troncon : on garde seulement random > ground_run > ground > 2 ----------
+          # ---------- 1) arbres : suppression des enfants (regroupee par parent) ----------
           dead = set()
           def collect(go_reader):
               dead.add(go_reader.path_id)
@@ -297,80 +302,114 @@ jobs:
                           die('enfants non retires du Transform %d (methode 2)' % tpid)
                       t.save()
 
-          kids = {}
-          for c in children_of(go_chunk):
-              kids.setdefault(name_of(c), []).append(c)
-          if 'random_start' not in kids or 'random' not in kids:
-              die('structure du troncon inattendue : %s' % sorted(kids))
-          for c in kids['random_start']:
-              remove(go_chunk, c, 'random_start')
-          go_random = kids['random'][0]
-          rkids = {}
-          for c in children_of(go_random):
-              rkids.setdefault(name_of(c), []).append(c)
-          if 'ground_run' not in rkids:
-              die('ground_run introuvable : %s' % sorted(rkids))
-          for other in [k for k in rkids if k != 'ground_run']:
-              for c in rkids[other]:
-                  remove(go_random, c, other)
-          go_ground_run = rkids['ground_run'][0]
-          n_ground = 0
-          for g in children_of(go_ground_run):
-              if name_of(g) != 'ground':
-                  continue
-              n_ground += 1
-              sub = children_of(g)
-              twos = [s for s in sub if name_of(s) == '2']
-              if len(twos) != 1:
-                  die('un "ground" n\'a pas exactement une variante "2" (%d)' % len(twos))
-              for s in sub:
-                  if name_of(s) != '2':
-                      remove(g, s, 'ground > ' + name_of(s))
-          if n_ground == 0:
-              die('aucun "ground" trouve')
-          print('  %d "ground" traites, %d objets a supprimer' % (n_ground, len(dead)))
-          flush_detach()
+          def one(go, name, label):
+              c = [k for k in children_of(go) if name_of(k) == name]
+              if len(c) != 1:
+                  die('%s : "%s" trouve %d fois (1 attendu)' % (label, name, len(c)))
+              return c[0]
 
-          # ---------- 2) donnees des 4 scripts ----------
+          def keep_only(go, names, label):
+              kept = []
+              for c in children_of(go):
+                  if name_of(c) in names:
+                      kept.append(c)
+                  else:
+                      remove(go, c, '%s > %s' % (label, name_of(c)))
+              if not kept:
+                  die('%s : plus aucun enfant (%s)' % (label, sorted(names)))
+              return kept
+
+          def ground_chunk(go, label):
+              # chunk : que random > ground_run > ground > 2
+              keep_only(go, {'random'}, label)
+              rnd = one(go, 'random', label)
+              keep_only(rnd, {'ground_run'}, label + ' > random')
+              gr = one(rnd, 'ground_run', label + ' > random')
+              n = 0
+              for g in children_of(gr):
+                  if name_of(g) != 'ground':
+                      continue
+                  n += 1
+                  one(g, '2', label + ' > ground')
+                  keep_only(g, {'2'}, label + ' > ground')
+              if n == 0:
+                  die(label + ' : aucun "ground"')
+              print('  %s : %d "ground" traites' % (label, n))
+
+          print('chunk bonus_long')
+          ground_chunk(go_ch_long, 'bonus_long')
+          print('chunk bonus_short')
+          ground_chunk(go_ch_short, 'bonus_short')
+
+          print('chunk short_1_track')
+          c1 = one(go_ch_1track, '1', 'short_1_track')
+          rc = one(c1, 'random_coins', 'short_1_track > 1')
+          one(rc, '3', 'random_coins')
+          keep_only(rc, {'3'}, 'random_coins')
+
+          print('chunk short_train_tops_moving_combined')
+          side = one(go_ch_comb, 'side', 'combined')
+          keep_only(side, {'trains_side'}, 'side')
+          ts = one(side, 'trains_side', 'side')
+          rz = one(ts, 'randomizer', 'trains_side')
+          groups = children_of(rz)
+          if len(groups) != 3 or any(name_of(g) != 'group' for g in groups):
+              die('randomizer : %s (3 "group" attendus)' % [name_of(g) for g in groups])
+          for i, g in enumerate(groups):
+              if i != 2:
+                  remove(rz, g, 'randomizer > group #%d' % (i + 1))
+
+          flush_detach()
+          print('  %d objets a supprimer au total' % len(dead))
+
+          # ---------- 2) donnees des scripts ----------
           def set_raw(reader, data):
               if not hasattr(reader, 'set_raw_data'):
                   die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
               reader.set_raw_data(data)
 
-          mb_chunk = mono_of(go_chunk)
-          raw = mb_chunk.get_raw_data()
-          cands = find_track_list(raw, set(objs.keys()))
-          if len(cands) != 1:
-              die('liste _trackObjects non retrouvee (%s)' % cands)
-          new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
-          print('  _trackObjects : %d -> %d' % (n_old, n_new))
-          if n_new >= n_old:
-              die('aucune reference retiree de _trackObjects')
-          set_raw(mb_chunk, new_raw)
+          ids = set(objs.keys())
+          for go, label in ((go_ch_long, 'bonus_long'), (go_ch_short, 'bonus_short'), (go_ch_1track, 'short_1_track'), (go_ch_comb, 'combined')):
+              mb = mono_of(go)
+              raw = mb.get_raw_data()
+              cands = find_track_list(raw, ids)
+              if len(cands) != 1:
+                  die('%s : liste _trackObjects non retrouvee (%s)' % (label, cands))
+              new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
+              print('  %s _trackObjects : %d -> %d' % (label, n_old, n_new))
+              set_raw(mb, new_raw)
 
-          mb_section = mono_of(go_section)
-          new_raw, old_z = patch_section(mb_section.get_raw_data())
-          print('  _zMinimum : %d -> 50' % old_z)
-          set_raw(mb_section, new_raw)
+          for go, label in ((go_sec_short, 'bonus_short'), (go_sec_long, 'bonus_long'), (go_sec_1track, 'short_1_track')):
+              mb = mono_of(go)
+              new_raw, old_z = patch_section(mb.get_raw_data())
+              print('  section %s _zMinimum : %d -> 50' % (label, old_z))
+              set_raw(mb, new_raw)
 
-          mb_group = mono_of(go_group)
-          head, items = parse_group(mb_group.get_raw_data())
-          keep = [it for it in items if it[2][1] == mb_section.path_id]
-          if len(keep) != 1:
-              keep = [it for it in items if it[0] == b'routeSection_default_bonus_long']
-          if len(keep) != 1:
-              die('routeSection_default_bonus_long absente du groupe (%s)' % [i[0] for i in items])
-          print('  groupe : %d sections -> 1 (%s)' % (len(items), keep[0][0].decode()))
-          set_raw(mb_group, build_group(head, keep))
+          def patch_group(go, wanted, label):
+              mb = mono_of(go)
+              head, items = parse_group(mb.get_raw_data())
+              keep = [it for it in items if it[0] in wanted]
+              if len(keep) != len(wanted):
+                  die('groupe %s : sections trouvees %s' % (label, [i[0] for i in items]))
+              print('  groupe %s : %d sections -> %d' % (label, len(items), len(keep)))
+              set_raw(mb, build_group(head, keep))
+              return mb
+
+          mb_expert = patch_group(go_expert, {b'route_section_default_short_1_track', b'route_section_default_short_train_tops_moving_combined'}, 'expert')
+          mb_special = patch_group(go_special, {b'routeSection_default_bonus_short', b'routeSection_default_bonus_long'}, 'special')
 
           mb_route = mono_of(go_route)
-          new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), (0, mb_group.path_id))
-          if mb_group.path_id not in [g[1] for g in old_groups]:
-              die('le groupe special n\'est pas dans la route par defaut (%s)' % old_groups)
-          print('  route : %d groupes -> 7 x special, distance %d -> 0' % (len(old_groups), old_dist))
+          new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), [(0, mb_expert.path_id), (0, mb_special.path_id)])
+          old_ids = [g[1] for g in old_groups]
+          if mb_expert.path_id not in old_ids or mb_special.path_id not in old_ids:
+              die('expert/special absents de la route par defaut (%s)' % old_ids)
+          print('  route : %d groupes -> expert + special, distance %d -> 0' % (len(old_groups), old_dist))
           set_raw(mb_route, new_raw)
 
           # ---------- 3) suppression des objets et sauvegarde ----------
+          protected = {mono_of(g).path_id for g in (go_route, go_special, go_expert, go_sec_short, go_sec_long, go_sec_1track, go_ch_long, go_ch_short, go_ch_1track, go_ch_comb)}
+          if dead & protected:
+              die('un objet protege est dans la liste a supprimer')
           for pid in dead:
               if pid not in objs:
                   die('objet %d deja absent' % pid)
@@ -388,17 +427,15 @@ jobs:
           af2 = env2.assets[0] if getattr(env2, 'assets', None) else env2.file
           if len(af2.objects) != n_before - len(dead):
               die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - len(dead)))
-          for pid in (mb_chunk.path_id, mb_section.path_id, mb_group.path_id, mb_route.path_id):
-              if pid not in af2.objects:
-                  die('controle : objet %d perdu' % pid)
           print('controle : relecture OK, %d objets' % len(af2.objects))
           objs = af2.objects
-          def show(go_reader, d=0):
+          def show(go_reader, d=0, maxd=4):
               print('    ' * d + '- ' + name_of(go_reader))
-              if d < 4:
+              if d < maxd:
                   for c in children_of(go_reader):
-                      show(c, d + 1)
-          show(objs[go_chunk.path_id])
+                      show(c, d + 1, maxd)
+          for g in (go_ch_long, go_ch_short, go_ch_1track, go_ch_comb):
+              show(objs[g.path_id], 0, 5)
 
           # ---------- 5) reconstruction de l'IPA ----------
           with zipfile.ZipFile('game_tm.ipa', 'w') as zo:
@@ -407,7 +444,7 @@ jobs:
                   zo.writestr(item, content, compress_type=zipfile.ZIP_DEFLATED)
           z.close()
           os.replace('game_tm.ipa', 'game.ipa')
-          print('game.ipa mis a jour : training map appliquee.')
+          print('game.ipa mis a jour : training map v2 appliquee.')
           PYEOF
           python3 training.py
       - uses: actions/upload-artifact@v5
