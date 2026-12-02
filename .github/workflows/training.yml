@@ -1,4 +1,4 @@
-name: Training map v2 (IPA modifie)
+name: Mods IPA (training map + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +10,14 @@ on:
         description: "Tag d'une Release de ce depot qui contient l'IPA (marche meme en prive)"
         required: false
         default: ""
+      training_map:
+        description: "Training map (recette randomkzn : lignes de pieces)"
+        type: boolean
+        default: true
+      unlock_debug:
+        description: "Debloquer le menu Debug du jeu"
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -51,6 +59,7 @@ jobs:
             exit 1
           fi
       - name: Training map v2 (recette randomkzn)
+        if: ${{ inputs.training_map }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -447,7 +456,97 @@ jobs:
           print('game.ipa mis a jour : training map v2 appliquee.')
           PYEOF
           python3 training.py
+      - name: Debloquer le menu Debug
+        if: ${{ inputs.unlock_debug }}
+        run: |
+          cat > debug_patch.py <<'PYEOF'
+          # ===== Debloquer le menu Debug : DebugSettings.get_IsAllowed -> true (ARM64) =====
+          import zipfile, struct, re, os, sys, plistlib
+
+          def die(msg):
+              sys.exit('ERREUR debug : ' + msg + '\nRien n\'est modifie.')
+
+          RVA = 0x341068                       # DebugSettings.get_IsAllowed (dump.cs)
+          NEW = bytes([0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6])   # mov w0,#1 ; ret
+
+          z = zipfile.ZipFile('game.ipa')
+          plist_name = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
+          base = plist_name[:-len('Info.plist')]
+          exe = plistlib.loads(z.read(plist_name))['CFBundleExecutable']
+          member = base + exe
+          data = bytearray(z.read(member))
+          print('binaire :', member, len(data), 'octets')
+
+          # --- tranche arm64 (fat ou thin) ---
+          magic = struct.unpack_from('>I', data, 0)[0]
+          slice_off = 0
+          if magic in (0xCAFEBABE, 0xCAFEBABF):
+              n = struct.unpack_from('>I', data, 4)[0]
+              found = None
+              for i in range(n):
+                  if magic == 0xCAFEBABE:
+                      cpu, sub, off, size, al = struct.unpack_from('>iiIII', data, 8 + 20 * i)
+                  else:
+                      cpu, sub, off, size, al, _r = struct.unpack_from('>iiQQII', data, 8 + 32 * i)
+                  if cpu == 0x0100000C:
+                      found = off
+              if found is None:
+                  die('pas de tranche arm64')
+              slice_off = found
+          if struct.unpack_from('<I', data, slice_off)[0] != 0xFEEDFACF:
+              die('ce n\'est pas un Mach-O 64 bits')
+          ncmds = struct.unpack_from('<I', data, slice_off + 16)[0]
+
+          # --- segments + chiffrement ---
+          segs = []
+          p = slice_off + 32
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', data, p)
+              if cmd == 0x19:
+                  name = bytes(data[p + 8:p + 24]).split(b'\0')[0].decode()
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', data, p + 24)
+                  segs.append((name, vmaddr, vmsize, fileoff, filesize))
+              elif cmd == 0x2C:
+                  cryptid = struct.unpack_from('<I', data, p + 16)[0]
+                  if cryptid != 0:
+                      die('binaire chiffre (FairPlay) : utilise un IPA decrypte')
+              p += size
+          text = [s for s in segs if s[0] == '__TEXT']
+          if not text:
+              die('segment __TEXT introuvable')
+          va = text[0][1] + RVA
+          print('VA cible : 0x%X' % va)
+          off = None
+          for name, vmaddr, vmsize, fileoff, filesize in segs:
+              if vmaddr <= va < vmaddr + filesize:
+                  off = slice_off + fileoff + (va - vmaddr)
+                  print('segment', name, '-> offset fichier 0x%X' % off)
+          if off is None or off % 4 != 0 or off + len(NEW) > len(data):
+              die('adresse hors du binaire ou non alignee (%s)' % off)
+          if text[0][4] < 0xF20000:
+              die('__TEXT trop petit (%d) : ce n\'est pas le binaire IL2CPP' % text[0][4])
+
+          old = bytes(data[off:off + len(NEW)])
+          print('octets d\'origine :', old.hex(' '))
+          if old == NEW:
+              print('deja patche : rien a faire')
+              sys.exit(0)
+          if old == b'\0' * len(NEW):
+              die('octets nuls a cet endroit : mauvaise adresse')
+          data[off:off + len(NEW)] = NEW
+          print('octets patches    :', NEW.hex(' '))
+
+          # --- reconstruction de l'IPA ---
+          with zipfile.ZipFile('game_dbg.ipa', 'w') as zo:
+              for item in z.infolist():
+                  content = bytes(data) if item.filename == member else z.read(item)
+                  zo.writestr(item, content, compress_type=zipfile.ZIP_DEFLATED)
+          z.close()
+          os.replace('game_dbg.ipa', 'game.ipa')
+          print('game.ipa mis a jour : menu Debug debloque.')
+          PYEOF
+          python3 debug_patch.py
       - uses: actions/upload-artifact@v5
         with:
-          name: game-training-map
+          name: game-modded
           path: game.ipa
