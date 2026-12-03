@@ -14,6 +14,14 @@ on:
         description: "Patterns train_tops_moving_multiple + train_tops_moving_combined en boucle (avec bonus_long entre)"
         type: boolean
         default: true
+      chunk_choice:
+        description: "Quel pattern mettre en boucle (pour tester un par un)"
+        type: choice
+        options:
+          - les_deux
+          - multiple_seulement
+          - combined_seulement
+        default: les_deux
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -60,6 +68,8 @@ jobs:
           fi
       - name: Pattern en boucle (train_tops_moving_multiple + bonus_long)
         if: ${{ inputs.training_map }}
+        env:
+          CHUNK_CHOICE: ${{ inputs.chunk_choice }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -174,6 +184,12 @@ jobs:
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
           TARGETS = [(6181, 'route_section_default_train_tops_moving_multiple'), (0, 'route_section_default_train_tops_moving_combined')]
+          CHOICE = os.environ.get('CHUNK_CHOICE', 'les_deux')
+          if CHOICE == 'multiple_seulement':
+              TARGETS = TARGETS[:1]
+          elif CHOICE == 'combined_seulement':
+              TARGETS = TARGETS[1:]
+          print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
