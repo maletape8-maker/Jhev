@@ -11,17 +11,18 @@ on:
         required: false
         default: ""
       training_map:
-        description: "Patterns train_tops_moving_multiple + train_tops_moving_combined en boucle (avec bonus_long entre)"
+        description: "Pattern train_tops_moving (ou autre, voir chunk_choice) en boucle (avec bonus_long entre)"
         type: boolean
         default: true
       chunk_choice:
         description: "Quel pattern mettre en boucle (pour tester un par un)"
         type: choice
         options:
-          - les_deux
+          - moving_seulement
+          - moving_et_multiple
           - multiple_seulement
           - combined_seulement
-        default: les_deux
+        default: moving_seulement
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -183,12 +184,21 @@ jobs:
           import UnityPy, zipfile, os, re, sys
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
-          TARGETS = [(6181, 'route_section_default_train_tops_moving_multiple'), (0, 'route_section_default_train_tops_moving_combined')]
-          CHOICE = os.environ.get('CHUNK_CHOICE', 'les_deux')
-          if CHOICE == 'multiple_seulement':
-              TARGETS = TARGETS[:1]
-          elif CHOICE == 'combined_seulement':
-              TARGETS = TARGETS[1:]
+          ALL_T = {
+              'multiple': (6181, 'route_section_default_train_tops_moving_multiple'),
+              'moving': (6179, 'route_section_default_train_tops_moving'),
+              'combined': (0, 'route_section_default_train_tops_moving_combined'),
+          }
+          CHOICE = os.environ.get('CHUNK_CHOICE', 'moving_seulement')
+          SEL = {
+              'moving_seulement': ['moving'],
+              'multiple_seulement': ['multiple'],
+              'combined_seulement': ['combined'],
+              'moving_et_multiple': ['multiple', 'moving'],
+          }
+          if CHOICE not in SEL:
+              die('chunk_choice inconnu : %s' % CHOICE)
+          TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
