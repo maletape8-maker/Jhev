@@ -18,11 +18,12 @@ on:
         description: "Quel pattern mettre en boucle (pour tester un par un)"
         type: choice
         options:
+          - epic_seulement
           - moving_seulement
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
-        default: moving_seulement
+        default: epic_seulement
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -188,9 +189,11 @@ jobs:
               'multiple': (6181, 'route_section_default_train_tops_moving_multiple'),
               'moving': (6179, 'route_section_default_train_tops_moving'),
               'combined': (0, 'route_section_default_train_tops_moving_combined'),
+              'epic': (0, 'EPIC?'),
           }
-          CHOICE = os.environ.get('CHUNK_CHOICE', 'moving_seulement')
+          CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           SEL = {
+              'epic_seulement': ['epic'],
               'moving_seulement': ['moving'],
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
@@ -309,6 +312,36 @@ jobs:
                           pass
               die('objet %s introuvable' % name)
           # objets : DefaultRoute, groupe special, section bonus_long (intercalaire), chunk bonus_long, section cible
+          def resolve_epic_section():
+              # la section qui pointe vers le chunk routeChunk_default_epic
+              go_c = find_go(0, 'routeChunk_default_epic')
+              chunk_monos = {o.path_id for tname, o in comp_list(read_obj(go_c)) if tname == 'MonoBehaviour'}
+              hits = []
+              for pid_s, o_s in objs.items():
+                  if o_s.type.name != 'GameObject':
+                      continue
+                  try:
+                      nm_s = o_s.peek_name()
+                  except Exception:
+                      continue
+                  if not re.match(r'(?i)route_?section', nm_s) or re.match(r'(?i)route_?section_?group', nm_s):
+                      continue
+                  try:
+                      ms = [c for tname, c in comp_list(read_obj(o_s)) if tname == 'MonoBehaviour']
+                      if len(ms) != 1:
+                          continue
+                      raw_s = ms[0].get_raw_data()
+                  except Exception:
+                      continue
+                  for q in range(32, len(raw_s) - 11, 4):
+                      if struct.unpack_from('<i', raw_s, q)[0] == 0 and struct.unpack_from('<q', raw_s, q + 4)[0] in chunk_monos:
+                          hits.append((pid_s, nm_s))
+                          break
+              print('  sections qui utilisent le chunk epic :', hits)
+              if len(hits) != 1:
+                  die('chunk epic : %d section(s) trouvee(s) (1 attendue) : %s' % (len(hits), [h[1] for h in hits]))
+              return hits[0]
+          TARGETS = [resolve_epic_section() if nm_ == 'EPIC?' else (pid_, nm_) for pid_, nm_ in TARGETS]
           go_route = find_go(9417, 'DefaultRoute')
           go_special = find_go(7679, 'route_section_group_default_special')
           go_sec_long = find_go(5537, 'routeSection_default_bonus_long')
