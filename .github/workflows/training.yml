@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       training_map:
-        description: "Patterns train_tops_moving_multiple + train_tops_moving en boucle (avec bonus_long entre)"
+        description: "Patterns train_tops_moving_multiple + train_tops_moving_combined en boucle (avec bonus_long entre)"
         type: boolean
         default: true
       unlock_debug:
@@ -173,7 +173,7 @@ jobs:
           import UnityPy, zipfile, os, re, sys
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
-          TARGETS = [(6181, 'route_section_default_train_tops_moving_multiple'), (6179, 'route_section_default_train_tops_moving')]
+          TARGETS = [(6181, 'route_section_default_train_tops_moving_multiple'), (0, 'route_section_default_train_tops_moving_combined')]
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
