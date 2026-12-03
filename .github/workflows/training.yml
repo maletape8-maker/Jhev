@@ -36,6 +36,10 @@ on:
         description: "Longueur de la section en unites (auto = 1260 pour epic, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
         required: false
         default: "auto"
+      variantes_sol:
+        description: "Obstacles gardes entre les patterns : 1,3,4 = obstacles (blocker avec pieces) ; 2 = 3 lignes de pieces (ancien comportement)"
+        required: false
+        default: "1,3,4"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -86,6 +90,7 @@ jobs:
           CHUNK_CHOICE: ${{ inputs.chunk_choice }}
           WITH_FILLER: ${{ inputs.intercalaire }}
           PATTERN_LENGTH: ${{ inputs.longueur }}
+          GROUND_VARIANTS: ${{ inputs.variantes_sol }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -216,12 +221,11 @@ jobs:
               'epic': (0, 'CHUNK?routeChunk_default_epic'),
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
-              'obst': (0, 'CHUNK?routeChunk_default_2_tracks_start'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           SEL = {
               'epic_seulement': ['epic'],
-              'ramp2_puis_obstacles': ['ramp2', 'obst'],
+              'ramp2_puis_obstacles': ['ramp2'],
               'ramp2_seulement': ['ramp2'],
               'track1_seulement': ['track1'],
               'ramp2_et_track1': ['ramp2', 'track1'],
@@ -452,6 +456,10 @@ jobs:
               if not kept:
                   die('%s : plus aucun enfant (%s)' % (label, sorted(names)))
               return kept
+          GV = [v_.strip() for v_ in os.environ.get('GROUND_VARIANTS', '1,3,4').split(',') if v_.strip()]
+          if not GV:
+              die('variantes_sol vide')
+          print('variantes du sol gardees :', GV)
           def ground_chunk(go, label):
               # chunk : que random > ground_run > ground > 2
               keep_only(go, {'random'}, label)
@@ -463,8 +471,9 @@ jobs:
                   if name_of(g) != 'ground':
                       continue
                   n += 1
-                  one(g, '2', label + ' > ground')
-                  keep_only(g, {'2'}, label + ' > ground')
+                  for v_ in GV:
+                      one(g, v_, label + ' > ground')
+                  keep_only(g, set(GV), label + ' > ground')
               if n == 0:
                   die(label + ' : aucun "ground"')
               print('  %s : %d "ground" traites' % (label, n))
@@ -547,10 +556,7 @@ jobs:
           if len(filler) != 1:
               die('groupe special : bonus_long trouve %d fois (%s)' % (len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
-          ALT = (CHOICE == 'ramp2_puis_obstacles')
-          if ALT:
-              new_items = [(target_items[0][0], w, target_items[0][2])]
-          elif os.environ.get('WITH_FILLER', 'false') == 'true':
+          if CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true':
               new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
           else:
               new_items = [(it_[0], w, it_[2]) for it_ in target_items]
@@ -559,30 +565,6 @@ jobs:
           # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
           mb_route = mono_of(go_route)
           route_groups = [(0, mb_special.path_id)]
-          if ALT:
-              rr = bytes(mb_route.get_raw_data())
-              cand = [struct.unpack_from('<iq', rr, 72 + 12 * k)[1] for k in range(5)]
-              cand = [c for c in cand if c != mb_special.path_id]
-              mb_b = None
-              for c in cand:
-                  o_b = objs.get(c)
-                  if o_b is None:
-                      continue
-                  try:
-                      raw_b = o_b.get_raw_data()
-                      go_b, script_b, nm_b, p_b = parse_header(raw_b)
-                      if script_b != special_script:
-                          continue
-                      head_b, items_b = parse_group(raw_b)
-                  except Exception:
-                      continue
-                  mb_b = o_b
-                  break
-              if mb_b is None:
-                  die('aucun 2e groupe de sections disponible pour les obstacles')
-              set_raw(mb_b, build_group(head_b, [(target_items[1][0], w, target_items[1][2])]))
-              route_groups.append((0, mb_b.path_id))
-              print('  groupe B (obstacles) : pathID %d (remplace %d sections)' % (mb_b.path_id, len(items_b)))
           new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), route_groups)
           old_ids = [g[1] for g in old_groups]
           if mb_special.path_id not in old_ids:
