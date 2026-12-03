@@ -24,6 +24,14 @@ on:
           - multiple_seulement
           - combined_seulement
         default: epic_seulement
+      intercalaire:
+        type: boolean
+        description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
+        default: false
+      longueur_epic:
+        description: "Longueur de la section epic en unites (1440 = origine). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        required: false
+        default: "1260"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -72,6 +80,8 @@ jobs:
         if: ${{ inputs.training_map }}
         env:
           CHUNK_CHOICE: ${{ inputs.chunk_choice }}
+          WITH_FILLER: ${{ inputs.intercalaire }}
+          PATTERN_LENGTH: ${{ inputs.longueur_epic }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -181,6 +191,16 @@ jobs:
               struct.pack_into('<i', b, 32, 50)
               b[36] = 0
               return bytes(b), old_z, old_active
+          def set_length(b, L):
+              # les 2 derniers entiers de la section = longueur (540, 1080, 1260, 1440, 1800 selon les sections)
+              b = bytearray(b)
+              if len(b) < 48:
+                  raise ValueError('section trop petite')
+              a, c = struct.unpack_from('<ii', b, len(b) - 8)
+              if a != c or a < 100 or a > 20000:
+                  raise ValueError('longueur inattendue (%d, %d)' % (a, c))
+              struct.pack_into('<ii', b, len(b) - 8, L, L)
+              return bytes(b), a
           # ===================== Pattern en boucle =====================
           import UnityPy, zipfile, os, re, sys
           def die(msg):
@@ -439,6 +459,13 @@ jobs:
               print('  %s : %d "ground" traites' % (label, n))
           print('chunk bonus_long')
           ground_chunk(go_ch_long, 'bonus_long')
+          go_ch_epic = None
+          if 'epic' in SEL[CHOICE]:
+              print('chunk epic : on ne garde que roofRun (plus de groundRun)')
+              go_ch_epic = find_go(0, 'routeChunk_default_epic')
+              rnd_e = one(go_ch_epic, 'Randomizer', 'epic')
+              keep_only(rnd_e, {'roofRun'}, 'epic > Randomizer')
+              one(rnd_e, 'roofRun', 'epic > Randomizer')
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -456,6 +483,15 @@ jobs:
           new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
           print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
           set_raw(mb, new_raw)
+          if go_ch_epic is not None:
+              mb_e = mono_of(go_ch_epic)
+              raw_e = mb_e.get_raw_data()
+              cands_e = find_track_list(raw_e, ids)
+              if len(cands_e) != 1:
+                  die('epic : liste _trackObjects non retrouvee (%s)' % (cands_e,))
+              new_raw_e, n_old_e, n_new_e = rewrite_track_list(raw_e, cands_e[0], lambda pid: pid not in dead)
+              print('  epic _trackObjects : %d -> %d' % (n_old_e, n_new_e))
+              set_raw(mb_e, new_raw_e)
           # section bonus_long : _zMinimum = 50
           mb = mono_of(go_sec_long)
           new_raw, old_z = patch_section(mb.get_raw_data())
@@ -469,6 +505,16 @@ jobs:
               except ValueError as e:
                   die(str(e))
               print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
+              try:
+                  L_new = int(os.environ.get('PATTERN_LENGTH', '0').strip() or '0')
+              except ValueError:
+                  die('longueur_epic doit etre un nombre')
+              if 'epic' in name_of(go_t) and L_new > 0:
+                  try:
+                      new_raw, old_len = set_length(new_raw, L_new)
+                  except ValueError as e:
+                      die('longueur de section : %s' % e)
+                  print('  section %s longueur : %d -> %d' % (name_of(go_t), old_len, L_new))
               set_raw(mb, new_raw)
           # groupe special : seulement [section cible, bonus_long], meme poids
           head_s, items_s = parse_group(special_raw)
@@ -476,7 +522,10 @@ jobs:
           if len(filler) != 1:
               die('groupe special : bonus_long trouve %d fois (%s)' % (len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
-          new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
+          if os.environ.get('WITH_FILLER', 'false') == 'true':
+              new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
+          else:
+              new_items = [(it_[0], w, it_[2]) for it_ in target_items]
           print('  groupe special : %d sections -> %d (cibles + bonus_long, poids %d)' % (len(items_s), len(new_items), w))
           set_raw(mb_special, build_group(head_s, new_items))
           # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
