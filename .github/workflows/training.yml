@@ -1,4 +1,4 @@
-name: Mods IPA (training map bonus_long + menu Debug)
+name: Mods IPA (pattern en boucle + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       training_map:
-        description: "Training map (3 objets : DefaultRoute, bonus_long section, bonus_long chunk)"
+        description: "Pattern train_tops_moving_multiple en boucle (avec bonus_long entre deux)"
         type: boolean
         default: true
       unlock_debug:
@@ -58,7 +58,7 @@ jobs:
             echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip)."
             exit 1
           fi
-      - name: Training map (3 objets)
+      - name: Pattern en boucle (train_tops_moving_multiple + bonus_long)
         if: ${{ inputs.training_map }}
         run: |
           pip install UnityPy
@@ -89,6 +89,14 @@ jobs:
                   return s
           def w_i32(v): return struct.pack('<i', v)
           def w_pptr(pp): return struct.pack('<iq', pp[0], pp[1])
+          def w_string(s): return w_i32(len(s)) + s + b'\0' * (align4(len(s)) - len(s))
+          def parse_header(b):
+              r = R(b, 0)
+              go = r.pptr()
+              r.p += 4
+              script = r.pptr()
+              name = r.string()
+              return go, script, name, r.p
           # ---------- RouteChunk : liste _trackObjects retrouvee par validation ----------
           def find_track_list(b, valid_ids):
               b = bytes(b)
@@ -113,6 +121,23 @@ jobs:
               kept = [e for e in entries if keep(e[1])]
               new = b[:q] + w_i32(len(kept)) + b''.join(w_pptr(e) for e in kept) + b[q + 4 + 12 * n:]
               return new, n, len(kept)
+          # ---------- RouteSectionGroup ----------
+          def parse_group(b):
+              go, script, name, p = parse_header(b)
+              r = R(b, p)
+              n = r.i32()
+              items = []
+              for _ in range(n):
+                  nm = r.string(); wt = r.i32(); pp = r.pptr()
+                  items.append((nm, wt, pp))
+              if r.p != len(b):
+                  raise ValueError('RouteSectionGroup : %d octets lus sur %d' % (r.p, len(b)))
+              return bytes(b[:p]), items
+          def build_group(head, items):
+              out = [head, w_i32(len(items))]
+              for nm, wt, pp in items:
+                  out += [w_string(nm), w_i32(wt), w_pptr(pp)]
+              return b''.join(out)
           # ---------- DefaultRoute ----------
           def patch_default_route(b, group_pptrs):
               b = bytes(b)
@@ -132,10 +157,23 @@ jobs:
               old = struct.unpack_from('<i', b, 32)[0]
               struct.pack_into('<i', b, 32, 50)
               return bytes(b), old
-          # ===================== Training map (3 objets) =====================
+          def open_section(b):
+              # section cible : _zMinimum = 50 (offset 32) et _zMaximumActive = false (octet 36)
+              b = bytearray(b)
+              if len(b) < 48:
+                  raise ValueError('RouteSection cible : taille %d trop petite' % len(b))
+              old_z = struct.unpack_from('<i', b, 32)[0]
+              old_active = b[36]
+              if old_z < 0 or old_z > 1000000 or old_active not in (0, 1):
+                  raise ValueError('RouteSection cible : valeurs inattendues (zMinimum=%d, zMaximumActive=%d)' % (old_z, old_active))
+              struct.pack_into('<i', b, 32, 50)
+              b[36] = 0
+              return bytes(b), old_z, old_active
+          # ===================== Pattern en boucle =====================
           import UnityPy, zipfile, os, re, sys
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
+          TARGET_NAME = 'route_section_default_train_tops_moving_multiple'
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -244,11 +282,35 @@ jobs:
                       except Exception:
                           pass
               die('objet %s introuvable' % name)
-          # les 3 objets a modifier + le groupe special (cible de DefaultRoute)
+          # objets : DefaultRoute, groupe special, section bonus_long (intercalaire), chunk bonus_long, section cible
           go_route = find_go(9417, 'DefaultRoute')
           go_special = find_go(7679, 'route_section_group_default_special')
           go_sec_long = find_go(5537, 'routeSection_default_bonus_long')
           go_ch_long = find_go(6206, 'routeChunk_default_bonus_long')
+          go_target = find_go(6181, TARGET_NAME)
+          # ---------- 0) retrouver l'entree de la section cible dans son groupe d'origine ----------
+          mb_special = mono_of(go_special)
+          special_raw = mb_special.get_raw_data()
+          _, special_script, _, _ = parse_header(special_raw)
+          hits = []
+          for pid, o in objs.items():
+              if o.type.name != 'MonoBehaviour':
+                  continue
+              try:
+                  raw = o.get_raw_data()
+                  go_p, script, nm, p = parse_header(raw)
+                  if script != special_script:
+                      continue
+                  head_g, items_g = parse_group(raw)
+              except Exception:
+                  continue
+              for it in items_g:
+                  if it[0] == TARGET_NAME.encode():
+                      hits.append((pid, it))
+          if not hits:
+              die('la section %s n\'est dans aucun groupe de sections' % TARGET_NAME)
+          print('  section cible trouvee dans %d groupe(s) : %s' % (len(hits), [h[0] for h in hits]))
+          target_item = hits[0][1]
           # ---------- 1) arbre du chunk bonus_long : suppression des enfants ----------
           dead = set()
           def collect(go_reader):
@@ -338,8 +400,24 @@ jobs:
           new_raw, old_z = patch_section(mb.get_raw_data())
           print('  section bonus_long _zMinimum : %d -> 50' % old_z)
           set_raw(mb, new_raw)
+          # section cible : _zMinimum = 50, _zMaximumActive = false
+          mb = mono_of(go_target)
+          try:
+              new_raw, old_z, old_active = open_section(mb.get_raw_data())
+          except ValueError as e:
+              die(str(e))
+          print('  section cible _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (old_z, old_active))
+          set_raw(mb, new_raw)
+          # groupe special : seulement [section cible, bonus_long], meme poids
+          head_s, items_s = parse_group(special_raw)
+          filler = [it for it in items_s if it[0] == b'routeSection_default_bonus_long']
+          if len(filler) != 1:
+              die('groupe special : bonus_long trouve %d fois (%s)' % (len(filler), [i[0] for i in items_s]))
+          w = filler[0][1] if filler[0][1] > 0 else 1
+          new_items = [(target_item[0], w, target_item[2]), filler[0]]
+          print('  groupe special : %d sections -> 2 (cible + bonus_long, poids %d)' % (len(items_s), w))
+          set_raw(mb_special, build_group(head_s, new_items))
           # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
-          mb_special = mono_of(go_special)
           mb_route = mono_of(go_route)
           new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), [(0, mb_special.path_id)])
           old_ids = [g[1] for g in old_groups]
@@ -348,7 +426,7 @@ jobs:
           print('  route : %d groupes -> special, distance %d -> 0' % (len(old_groups), old_dist))
           set_raw(mb_route, new_raw)
           # ---------- 3) suppression des objets et sauvegarde ----------
-          protected = {mono_of(g).path_id for g in (go_route, go_special, go_sec_long, go_ch_long)}
+          protected = {mono_of(g).path_id for g in (go_route, go_special, go_sec_long, go_ch_long, go_target)}
           if dead & protected:
               die('un objet protege est dans la liste a supprimer')
           for pid in dead:
@@ -392,7 +470,7 @@ jobs:
                   zo.writestr(item, content, compress_type=zipfile.ZIP_DEFLATED)
           z.close()
           os.replace('game_tm.ipa', 'game.ipa')
-          print('game.ipa mis a jour : training map (3 objets) appliquee.')
+          print('game.ipa mis a jour : pattern en boucle applique.')
           PYEOF
           python3 training.py
       - name: Debloquer le menu Debug
