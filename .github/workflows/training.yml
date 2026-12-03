@@ -1,4 +1,4 @@
-name: Mods IPA (pattern en boucle + menu Debug)
+name: Mods IPA (patterns en boucle + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       training_map:
-        description: "Pattern train_tops_moving_multiple en boucle (avec bonus_long entre deux)"
+        description: "Patterns train_tops_moving_multiple + train_tops_moving en boucle (avec bonus_long entre)"
         type: boolean
         default: true
       unlock_debug:
@@ -173,7 +173,7 @@ jobs:
           import UnityPy, zipfile, os, re, sys
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
-          TARGET_NAME = 'route_section_default_train_tops_moving_multiple'
+          TARGETS = [(6181, 'route_section_default_train_tops_moving_multiple'), (6179, 'route_section_default_train_tops_moving')]
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -287,12 +287,13 @@ jobs:
           go_special = find_go(7679, 'route_section_group_default_special')
           go_sec_long = find_go(5537, 'routeSection_default_bonus_long')
           go_ch_long = find_go(6206, 'routeChunk_default_bonus_long')
-          go_target = find_go(6181, TARGET_NAME)
+          go_targets = [find_go(pid_, nm_) for pid_, nm_ in TARGETS]
           # ---------- 0) retrouver l'entree de la section cible dans son groupe d'origine ----------
           mb_special = mono_of(go_special)
           special_raw = mb_special.get_raw_data()
           _, special_script, _, _ = parse_header(special_raw)
-          hits = []
+          target_names = {nm_.encode(): nm_ for _, nm_ in TARGETS}
+          found_items = {}
           for pid, o in objs.items():
               if o.type.name != 'MonoBehaviour':
                   continue
@@ -305,12 +306,13 @@ jobs:
               except Exception:
                   continue
               for it in items_g:
-                  if it[0] == TARGET_NAME.encode():
-                      hits.append((pid, it))
-          if not hits:
-              die('la section %s n\'est dans aucun groupe de sections' % TARGET_NAME)
-          print('  section cible trouvee dans %d groupe(s) : %s' % (len(hits), [h[0] for h in hits]))
-          target_item = hits[0][1]
+                  if it[0] in target_names and it[0] not in found_items:
+                      found_items[it[0]] = (pid, it)
+          for nm_b in target_names:
+              if nm_b not in found_items:
+                  die('la section %s n\'est dans aucun groupe de sections' % target_names[nm_b])
+          print('  sections cibles trouvees dans les groupes :', {target_names[k]: v[0] for k, v in found_items.items()})
+          target_items = [found_items[nm_.encode()][1] for _, nm_ in TARGETS]
           # ---------- 1) arbre du chunk bonus_long : suppression des enfants ----------
           dead = set()
           def collect(go_reader):
@@ -400,22 +402,23 @@ jobs:
           new_raw, old_z = patch_section(mb.get_raw_data())
           print('  section bonus_long _zMinimum : %d -> 50' % old_z)
           set_raw(mb, new_raw)
-          # section cible : _zMinimum = 50, _zMaximumActive = false
-          mb = mono_of(go_target)
-          try:
-              new_raw, old_z, old_active = open_section(mb.get_raw_data())
-          except ValueError as e:
-              die(str(e))
-          print('  section cible _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (old_z, old_active))
-          set_raw(mb, new_raw)
+          # sections cibles : _zMinimum = 50, _zMaximumActive = false
+          for go_t in go_targets:
+              mb = mono_of(go_t)
+              try:
+                  new_raw, old_z, old_active = open_section(mb.get_raw_data())
+              except ValueError as e:
+                  die(str(e))
+              print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
+              set_raw(mb, new_raw)
           # groupe special : seulement [section cible, bonus_long], meme poids
           head_s, items_s = parse_group(special_raw)
           filler = [it for it in items_s if it[0] == b'routeSection_default_bonus_long']
           if len(filler) != 1:
               die('groupe special : bonus_long trouve %d fois (%s)' % (len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
-          new_items = [(target_item[0], w, target_item[2]), filler[0]]
-          print('  groupe special : %d sections -> 2 (cible + bonus_long, poids %d)' % (len(items_s), w))
+          new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
+          print('  groupe special : %d sections -> %d (cibles + bonus_long, poids %d)' % (len(items_s), len(new_items), w))
           set_raw(mb_special, build_group(head_s, new_items))
           # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
           mb_route = mono_of(go_route)
@@ -426,7 +429,7 @@ jobs:
           print('  route : %d groupes -> special, distance %d -> 0' % (len(old_groups), old_dist))
           set_raw(mb_route, new_raw)
           # ---------- 3) suppression des objets et sauvegarde ----------
-          protected = {mono_of(g).path_id for g in (go_route, go_special, go_sec_long, go_ch_long, go_target)}
+          protected = {mono_of(g).path_id for g in [go_route, go_special, go_sec_long, go_ch_long] + go_targets}
           if dead & protected:
               die('un objet protege est dans la liste a supprimer')
           for pid in dead:
