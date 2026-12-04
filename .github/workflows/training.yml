@@ -26,6 +26,7 @@ on:
           - "Full Route"
           - "Only 3 Rows"
           - "Only Pogo"
+          - "Line Coin Infinite"
           - ramp2_seulement
           - groupe_unique_roll
           - groupe_unique_jump
@@ -37,7 +38,7 @@ on:
         description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
         default: false
       longueur:
-        description: "Longueur de la section en unites (auto = 1260 pour Blindado, 1500 pour Pièce colle, 600 pour Only Pogo, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        description: "Longueur de la section en unites (auto = 1260 pour Blindado, 1500 pour Pièce colle, 600 pour Only Pogo, 360 pour Line Coin Infinite (multiple de 30, max 840), sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
         required: false
         default: "auto"
       intercalaire_chunk:
@@ -261,6 +262,7 @@ jobs:
               'Full Route': 'full_route',
               'Only 3 Rows': 'only_3_rows',
               'Only Pogo': 'only_pogo',
+              'Line Coin Infinite': 'line_coin',
           }.items()}
           CHOICE_RAW = os.environ.get('CHUNK_CHOICE', 'Blindado')
           CHOICE = ALIASES.get(norm(CHOICE_RAW), CHOICE_RAW)
@@ -278,6 +280,7 @@ jobs:
               'full_route': ['bonus_short', 'bonus_long'],
               'only_3_rows': ['bonus_long'],
               'only_pogo': ['pogo'],
+              'line_coin': ['pogo'],
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
@@ -302,8 +305,16 @@ jobs:
           HIGHDIST = (CHOICE == 'high_distance')
           FULLROUTE = (CHOICE == 'full_route')
           THREEROWS = (CHOICE == 'only_3_rows')
-          POGO = (CHOICE == 'only_pogo')
+          LINECOIN = (CHOICE == 'line_coin')
+          POGO = (CHOICE == 'only_pogo') or LINECOIN
           IMG = HIGHDIST or FULLROUTE or THREEROWS or POGO
+          POGO_LEN = 0
+          if POGO:
+              pl_env = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
+              try:
+                  POGO_LEN = (360 if LINECOIN else 600) if pl_env in ('', 'auto') else int(pl_env)
+              except ValueError:
+                  die('longueur doit etre un nombre ou auto')
           if HIGHDIST or FULLROUTE:
               FILLER = 'bonus_short'
           if THREEROWS:
@@ -676,6 +687,43 @@ jobs:
                   raise
               except Exception as e_:
                   print('  (m_IsActive non lu : %r)' % (e_,))
+          if LINECOIN:
+              # ligne de pieces au milieu : on deplace des "Coin (Single)" (x=0, y=0, a plat) du chunk 2_tracks_mid_var_1
+              # dans le chunk pogostick_start (section de 1 seul chunk) et on retire le pickup pogo
+              N_COINS = (POGO_LEN if POGO_LEN > 0 else 180) // 30
+              go_ch_pg = find_go(0, 'routeChunk_default_pogostick_start')
+              pk_ = one(go_ch_pg, 'PickupSpawnPoint(DynamicPogoStick)', 'pogostick_start')
+              go_src = find_go(0, 'routeChunk_default_2_tracks_mid_var_1')
+              ps_ = one(go_src, 'pillars_short', '2_tracks_mid_var_1')
+              coins_ = [c_ for c_ in children_of(ps_) if name_of(c_) == 'Coin (Single)']
+              print('  pieces disponibles dans 2_tracks_mid_var_1 > pillars_short : %d, utilisees : %d' % (len(coins_), N_COINS))
+              if N_COINS < 5 or len(coins_) < N_COINS:
+                  die('Line Coin : %d pieces demandees (5 minimum), %d disponibles (longueur maximum 840)' % (N_COINS, len(coins_)))
+              coins_ = coins_[:N_COINS]
+              tf_ps = transform_of(ps_)
+              tf_cp = transform_of(go_ch_pg)
+              tf_pk = transform_of(pk_)
+              ent_c = pending.setdefault(tf_ps.path_id, [tf_ps, set()])
+              coin_tfs = []
+              for c_ in coins_:
+                  tfc_ = transform_of(c_)
+                  ent_c[1].add(tfc_.path_id)
+                  coin_tfs.append(tfc_)
+              collect(pk_, dead)
+              try:
+                  t_cp = tf_cp.read_typetree()
+                  t_cp['m_Children'] = [c_ for c_ in t_cp['m_Children'] if c_['m_PathID'] != tf_pk.path_id] + [{'m_FileID': 0, 'm_PathID': t_.path_id} for t_ in coin_tfs]
+                  tf_cp.save_typetree(t_cp)
+                  for i_, tfc_ in enumerate(coin_tfs):
+                      t_c = tfc_.read_typetree()
+                      t_c['m_Father'] = {'m_FileID': 0, 'm_PathID': tf_cp.path_id}
+                      t_c['m_LocalPosition'] = {'x': 0.0, 'y': 0.0, 'z': 15.0 + 30.0 * i_}
+                      tfc_.save_typetree(t_c)
+              except SystemExit:
+                  raise
+              except Exception as e_:
+                  die('deplacement des pieces impossible (%r)' % (e_,))
+              print('  %d pieces deplacees dans pogostick_start (x=0, z=15..%d), pickup pogo retire' % (N_COINS, 15 + 30 * (N_COINS - 1)))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -766,6 +814,22 @@ jobs:
           new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead and pid not in gone)
           print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
           set_raw(mb, new_raw)
+          if LINECOIN:
+              mb_pg2 = mono_of(go_ch_pg)
+              raw_pg2 = bytes(mb_pg2.get_raw_data())
+              cands_pg = []
+              for q_ in find_track_list(raw_pg2, ids):
+                  n_ = struct.unpack_from('<i', raw_pg2, q_)[0]
+                  if any(struct.unpack_from('<iq', raw_pg2, q_ + 4 + 12 * k_)[1] in dead for k_ in range(n_)):
+                      cands_pg.append(q_)
+              if len(cands_pg) > 1:
+                  die('pogostick_start : %d listes _trackObjects contiennent le pickup' % len(cands_pg))
+              if cands_pg:
+                  nr_pg2, a_pg, b_pg = rewrite_track_list(raw_pg2, cands_pg[0], lambda pid: pid not in dead and pid not in gone)
+                  print('  pogostick_start _trackObjects : %d -> %d' % (a_pg, b_pg))
+                  set_raw(mb_pg2, nr_pg2)
+              else:
+                  print('  pogostick_start : le pickup n\'est dans aucune liste _trackObjects')
           if 'bsb' in SEL[CHOICE]:
               mb_c = mono_of(go_ch_b)
               raw_c = bytes(mb_c.get_raw_data())
@@ -888,11 +952,7 @@ jobs:
               # section pogostick_start : seule section du groupe special, longueur reglable (le pickup reste a z=90)
               mb_pg = mono_of(go_targets[0])
               raw_pg = mb_pg.get_raw_data()
-              pl_pg = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
-              try:
-                  L_pg = 600 if pl_pg in ('', 'auto') else int(pl_pg)
-              except ValueError:
-                  die('longueur doit etre un nombre ou auto')
+              L_pg = POGO_LEN
               print('  section pogostick_start : longueur actuelle %d' % struct.unpack_from('<i', raw_pg, len(raw_pg) - 8)[0])
               if L_pg > 0:
                   if L_pg < 150:
@@ -989,6 +1049,8 @@ jobs:
           show(objs[go_ch_long.path_id], 0, 5)
           for go_pc in pruned_chunks:
               show(objs[go_pc.path_id], 0, 5)
+          if LINECOIN:
+              show(objs[go_ch_pg.path_id], 0, 2)
           # ---------- 5) reconstruction de l'IPA ----------
           with zipfile.ZipFile('game_tm.ipa', 'w') as zo:
               for item in z.infolist():
