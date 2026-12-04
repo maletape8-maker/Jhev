@@ -535,7 +535,10 @@ jobs:
                          or (n_ == 'Coins (Line)' and x_ == 0 and z_ == 165)
                          or n_ == 'PickupSpawnPoint(Easy)', 's-s', 5)
               # la barriere du milieu passe de z=270 a z=150 (juste devant les trains, qui commencent a z=180)
-              tb = transform_of(one(go_ch_b, 'blocker_group_place', 's-s'))
+              cand_b = [c_ for c_ in children_of(go_ch_b) if name_of(c_) == 'blocker_group_place' and pos_xz(c_) == (0, 270)]
+              if len(cand_b) != 1:
+                  die('s-s : barriere du milieu trouvee %d fois (1 attendue)' % len(cand_b))
+              tb = transform_of(cand_b[0])
               rawb = bytearray(tb.get_raw_data())
               x_old, z_old = struct.unpack_from('<ff', rawb, 28)[0], struct.unpack_from('<f', rawb, 36)[0]
               if round(x_old) != 0 or round(z_old) != 270:
