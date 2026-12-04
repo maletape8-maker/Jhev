@@ -36,10 +36,17 @@ on:
         description: "Longueur de la section en unites (auto = 1260 pour epic, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
         required: false
         default: "auto"
+      intercalaire_chunk:
+        description: "Chunk mis entre les patterns (si intercalaire coche ou choix ramp2_puis_obstacles)"
+        type: choice
+        options:
+          - bonus_short
+          - bonus_long
+        default: bonus_short
       variantes_sol:
-        description: "Obstacles gardes entre les patterns : 1,3,4 = obstacles (blocker avec pieces) ; 2 = 3 lignes de pieces (ancien comportement)"
+        description: "Variante(s) du sol gardee(s) dans l'intercalaire. auto = 2 pour bonus_short (rangee d'obstacles), 1,3,4 pour bonus_long"
         required: false
-        default: "1,3,4"
+        default: "auto"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -91,6 +98,7 @@ jobs:
           WITH_FILLER: ${{ inputs.intercalaire }}
           PATTERN_LENGTH: ${{ inputs.longueur }}
           GROUND_VARIANTS: ${{ inputs.variantes_sol }}
+          FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -223,6 +231,10 @@ jobs:
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
+          FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
+          FILLER_IDS = {'bonus_short': (6426, 7854), 'bonus_long': (5537, 6206)}
+          if FILLER not in FILLER_IDS:
+              die('intercalaire_chunk inconnu : %s' % FILLER)
           SEL = {
               'epic_seulement': ['epic'],
               'ramp2_puis_obstacles': ['ramp2'],
@@ -379,8 +391,8 @@ jobs:
           TARGETS = [resolve_section(nm_[6:]) if nm_.startswith('CHUNK?') else (pid_, nm_) for pid_, nm_ in TARGETS]
           go_route = find_go(9417, 'DefaultRoute')
           go_special = find_go(7679, 'route_section_group_default_special')
-          go_sec_long = find_go(5537, 'routeSection_default_bonus_long')
-          go_ch_long = find_go(6206, 'routeChunk_default_bonus_long')
+          go_sec_long = find_go(FILLER_IDS[FILLER][0], 'routeSection_default_' + FILLER)
+          go_ch_long = find_go(FILLER_IDS[FILLER][1], 'routeChunk_default_' + FILLER)
           go_targets = [find_go(pid_, nm_) for pid_, nm_ in TARGETS]
           # ---------- 0) retrouver l'entree de la section cible dans son groupe d'origine ----------
           mb_special = mono_of(go_special)
@@ -456,7 +468,10 @@ jobs:
               if not kept:
                   die('%s : plus aucun enfant (%s)' % (label, sorted(names)))
               return kept
-          GV = [v_.strip() for v_ in os.environ.get('GROUND_VARIANTS', '1,3,4').split(',') if v_.strip()]
+          GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
+          if GVS in ('', 'auto'):
+              GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
+          GV = [v_.strip() for v_ in GVS.split(',') if v_.strip()]
           if not GV:
               die('variantes_sol vide')
           print('variantes du sol gardees :', GV)
@@ -477,8 +492,8 @@ jobs:
               if n == 0:
                   die(label + ' : aucun "ground"')
               print('  %s : %d "ground" traites' % (label, n))
-          print('chunk bonus_long')
-          ground_chunk(go_ch_long, 'bonus_long')
+          print('chunk', FILLER)
+          ground_chunk(go_ch_long, FILLER)
           pruned_chunks = []
           if 'epic' in SEL[CHOICE]:
               print('chunk epic : on ne garde que roofRun (plus de groundRun)')
@@ -552,9 +567,9 @@ jobs:
               set_raw(mb, new_raw)
           # groupe special : seulement [section cible, bonus_long], meme poids
           head_s, items_s = parse_group(special_raw)
-          filler = [it for it in items_s if it[0] == b'routeSection_default_bonus_long']
+          filler = [it for it in items_s if it[0] == ('routeSection_default_' + FILLER).encode()]
           if len(filler) != 1:
-              die('groupe special : bonus_long trouve %d fois (%s)' % (len(filler), [i[0] for i in items_s]))
+              die('groupe special : %s trouve %d fois (%s)' % (FILLER, len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
           if CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true':
               new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
