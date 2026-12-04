@@ -48,6 +48,10 @@ on:
         description: "Variante(s) du sol gardee(s) dans l'intercalaire. auto = 2 pour bonus_short (rangee d'obstacles), 1,3,4 pour bonus_long"
         required: false
         default: "auto"
+      chunk_libre:
+        description: "Pour tester un chunk precis : ecris son nom sans le prefixe routeChunk_default_ (ex: 4_units_3_tracks_s-b-s-b). Vide = on utilise chunk_choice"
+        required: false
+        default: ""
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -98,6 +102,7 @@ jobs:
           CHUNK_CHOICE: ${{ inputs.chunk_choice }}
           WITH_FILLER: ${{ inputs.intercalaire }}
           PATTERN_LENGTH: ${{ inputs.longueur }}
+          CHUNK_LIBRE: ${{ inputs.chunk_libre }}
           GROUND_VARIANTS: ${{ inputs.variantes_sol }}
           FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
         run: |
@@ -249,6 +254,11 @@ jobs:
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
           }
+          LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
+          if LIBRE:
+              ALL_T['libre'] = (0, 'CHUNK?routeChunk_default_' + LIBRE)
+              SEL['libre'] = ['libre']
+              CHOICE = 'libre'
           if CHOICE not in SEL:
               die('chunk_choice inconnu : %s' % CHOICE)
           TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
@@ -567,7 +577,7 @@ jobs:
               print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
               pl = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
               if pl in ('', 'auto'):
-                  L_new = 1260 if 'epic' in name_of(go_t) else (900 if '3_tracks_b-s-b' in name_of(go_t) else 0)
+                  L_new = 1260 if 'epic' in name_of(go_t) else (900 if ('3_tracks_b-s-b' in name_of(go_t) or LIBRE) else 0)
               else:
                   try:
                       L_new = int(pl)
