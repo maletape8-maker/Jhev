@@ -25,6 +25,7 @@ on:
           - "Row with Obstacle (High Distance)"
           - "Full Route"
           - "Only 3 Rows"
+          - "Only Pogo"
           - ramp2_seulement
           - groupe_unique_roll
           - groupe_unique_jump
@@ -36,7 +37,7 @@ on:
         description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
         default: false
       longueur:
-        description: "Longueur de la section en unites (auto = 1260 pour epic, 1500 pour barriere_trains, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        description: "Longueur de la section en unites (auto = 1260 pour Blindado, 1500 pour Pièce colle, 600 pour Only Pogo, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
         required: false
         default: "auto"
       intercalaire_chunk:
@@ -247,6 +248,7 @@ jobs:
               'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
               'bonus_short': (6426, 'routeSection_default_bonus_short'),
               'bonus_long': (5537, 'routeSection_default_bonus_long'),
+              'pogo': (5539, 'routeSection_default_pogostick_start'),
           }
           def norm(t_):
               return re.sub(r'[^a-z0-9]', '', t_.lower())
@@ -258,6 +260,7 @@ jobs:
               'Row with Obstacle (High Distance)': 'high_distance',
               'Full Route': 'full_route',
               'Only 3 Rows': 'only_3_rows',
+              'Only Pogo': 'only_pogo',
           }.items()}
           CHOICE_RAW = os.environ.get('CHUNK_CHOICE', 'Blindado')
           CHOICE = ALIASES.get(norm(CHOICE_RAW), CHOICE_RAW)
@@ -274,6 +277,7 @@ jobs:
               'high_distance': ['bonus_short'],
               'full_route': ['bonus_short', 'bonus_long'],
               'only_3_rows': ['bonus_long'],
+              'only_pogo': ['pogo'],
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
@@ -298,7 +302,8 @@ jobs:
           HIGHDIST = (CHOICE == 'high_distance')
           FULLROUTE = (CHOICE == 'full_route')
           THREEROWS = (CHOICE == 'only_3_rows')
-          IMG = HIGHDIST or FULLROUTE or THREEROWS
+          POGO = (CHOICE == 'only_pogo')
+          IMG = HIGHDIST or FULLROUTE or THREEROWS or POGO
           if HIGHDIST or FULLROUTE:
               FILLER = 'bonus_short'
           if THREEROWS:
@@ -580,7 +585,8 @@ jobs:
               gmode = 'keep_others'
           if THREEROWS:
               gmode = 'del_start'
-          ground_chunk(go_ch_long, FILLER, gmode)
+          if not POGO:
+              ground_chunk(go_ch_long, FILLER, gmode)
           pruned_chunks = []
           if 'epic' in SEL[CHOICE]:
               print('chunk epic : on ne garde que roofRun (plus de groundRun)')
@@ -878,6 +884,25 @@ jobs:
               zmin_list = [go_sec_long, go_sec_bl, go_sec_t1]
           elif THREEROWS:
               zmin_list = [go_sec_long]
+          if POGO:
+              # section pogostick_start : seule section du groupe special, longueur reglable (le pickup reste a z=90)
+              mb_pg = mono_of(go_targets[0])
+              raw_pg = mb_pg.get_raw_data()
+              pl_pg = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
+              try:
+                  L_pg = 600 if pl_pg in ('', 'auto') else int(pl_pg)
+              except ValueError:
+                  die('longueur doit etre un nombre ou auto')
+              print('  section pogostick_start : longueur actuelle %d' % struct.unpack_from('<i', raw_pg, len(raw_pg) - 8)[0])
+              if L_pg > 0:
+                  if L_pg < 150:
+                      die('longueur trop petite pour le pogo (%d, minimum 150)' % L_pg)
+                  try:
+                      nr_pg, ol_pg = set_length(raw_pg, L_pg)
+                  except ValueError as e:
+                      die('longueur de section : %s' % e)
+                  print('  section pogostick_start longueur : %d -> %d' % (ol_pg, L_pg))
+                  set_raw(mb_pg, nr_pg)
           for g_ in zmin_list:
               mb_z = mono_of(g_)
               try:
