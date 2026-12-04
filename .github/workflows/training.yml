@@ -57,9 +57,9 @@ on:
         required: false
         default: ""
       ordre_alterne:
-        description: "Pour groupe_alterne : ordre des barrieres le long de la piste (roll, jump, standard), repete en boucle"
+        description: "Pour groupe_alterne : type de barriere de chaque nouvelle ligne d obstacles, dans l ordre (roll, jump, standard), repete en boucle"
         required: false
-        default: "roll,jump,standard"
+        default: "roll,standard,jump"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -281,7 +281,7 @@ jobs:
           UNIQUE_KIND = CHOICE[len('groupe_unique_'):] if CHOICE.startswith('groupe_unique_') else ''
           BARRIER = UNIQUE_KIND
           ALTERNE = (CHOICE == 'groupe_alterne')
-          ORDER = [k_.strip() for k_ in os.environ.get('ORDRE_ALTERNE', 'roll,jump,standard').split(',') if k_.strip()]
+          ORDER = [k_.strip() for k_ in os.environ.get('ORDRE_ALTERNE', 'roll,standard,jump').split(',') if k_.strip()]
           if ALTERNE:
               FILLER = 'bonus_short'
               BARRIER = 'alterne'
@@ -675,9 +675,29 @@ jobs:
               for o_ in src_mbs:
                   src_ids[o_.path_id] = 'MB'
               print('  prefab source : pathID %d, ids %s' % (src_g.path_id, src_ids))
-              order = sorted(places, key=lambda p_: (world_xz(p_), p_.path_id))
+              def parent_go(go_r):
+                  t_ = read_obj(transform_of(go_r))
+                  fo = deref(t_.m_Father)
+                  return deref(read_obj(fo).m_GameObject) if fo is not None else None
+              def row_of(go_r):
+                  cur = go_r
+                  for _ in range(30):
+                      cur = parent_go(cur)
+                      if cur is None:
+                          break
+                      if name_of(cur) == 'ground':
+                          return cur
+                  die('emplacement sans ancetre "ground"')
+              rows = {}
+              for p_ in places:
+                  r_ = row_of(p_)
+                  rows.setdefault(r_.path_id, (r_, []))[1].append(p_)
+              row_list = sorted(rows.values(), key=lambda t_: (world_xz(t_[0]), t_[0].path_id))
+              print('  lignes d obstacles (ground) : %d, emplacements par ligne : %s' % (len(row_list), [len(t_[1]) for t_ in row_list]))
+              print('  types par ligne : %s' % [ORDER[k_ % len(ORDER)] for k_ in range(len(row_list))])
+              order = [(i_, p_) for i_, (r_, ps_) in enumerate(row_list) for p_ in ps_]
               total_hits = 0
-              for i_, p_ in enumerate(order):
+              for i_, p_ in order:
                   kind_ = ORDER[i_ % len(ORDER)]
                   kid_ = kid_of[kind_]
                   mbs_p = [o_ for tn_, o_ in comp_list(read_obj(p_)) if tn_ == 'MonoBehaviour']
