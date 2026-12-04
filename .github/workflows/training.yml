@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + rangees roll/standard/jump + menu Debug)
+name: Mods IPA (patterns en boucle + rangees de barrieres dans l'ordre + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -28,7 +28,7 @@ on:
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
-          - rangees_standard_jump_roll
+          - rangees_dans_l_ordre
           - rangee_barriere_alternee
           - rangee_barriere_roll
           - rangee_barriere_jump
@@ -243,10 +243,11 @@ jobs:
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
               'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
               'bonus_short': (6426, 'routeSection_default_bonus_short'),
+              'bonus_long': (5537, 'routeSection_default_bonus_long'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
-          FILLER_IDS = {'bonus_short': (6426, 7854), 'bonus_long': (5537, 6206)}
+          FILLER_IDS = {'bonus_short': (6426, 3916), 'bonus_long': (5537, 6206)}
           if FILLER not in FILLER_IDS:
               die('intercalaire_chunk inconnu : %s' % FILLER)
           SEL = {
@@ -260,7 +261,7 @@ jobs:
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
-              'rangees_standard_jump_roll': ['bonus_short'],
+              'rangees_dans_l_ordre': ['bonus_long'],
               'rangee_barriere_alternee': ['bonus_short'],
               'rangee_barriere_roll': ['bonus_short'],
               'rangee_barriere_jump': ['bonus_short'],
@@ -275,14 +276,18 @@ jobs:
               die('chunk_choice inconnu : %s' % CHOICE)
           TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
-          if CHOICE == 'rangees_standard_jump_roll':
+          # ORDRE DES RANGEES (rangees_dans_l_ordre) : modifie cette ligne pour changer l'ordre
+          #   jump = "grande barriere", roll = "open" (on descend), standard = "closed"
+          ORDER = ['jump', 'roll', 'standard']
+          if CHOICE == 'rangees_dans_l_ordre':
               BARRIER = 'rangees'
+              FILLER = 'bonus_long'
           elif CHOICE.startswith('rangee_barriere_'):
               BARRIER = CHOICE[len('rangee_barriere_'):]
+              FILLER = 'bonus_short'
           else:
               BARRIER = ''
-          if BARRIER:
-              FILLER = 'bonus_short'
+          BAR_JOBS = []
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -516,7 +521,7 @@ jobs:
                   die('%s : %d element(s) gardes (%d attendus)' % (label, kept, expected))
           GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
           if GVS in ('', 'auto'):
-              GVS = ('1,2,3' if BARRIER == 'rangees' else '2') if FILLER == 'bonus_short' else '1,3,4'
+              GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
           GV = [v_.strip() for v_ in GVS.split(',') if v_.strip()]
           if not GV:
               die('variantes_sol vide')
@@ -538,8 +543,103 @@ jobs:
               if n == 0:
                   die(label + ' : aucun "ground"')
               print('  %s : %d "ground" traites' % (label, n))
+          def collect_ex(go_reader, excl):
+              if go_reader.path_id in excl:
+                  return
+              dead.add(go_reader.path_id)
+              for tname, o in comp_list(read_obj(go_reader)):
+                  dead.add(o.path_id)
+              for c in children_of(go_reader):
+                  collect_ex(c, excl)
+          def remove_ex(parent, child, excl, label):
+              print('  suppression :', label, '(pathID %d)' % child.path_id)
+              collect_ex(child, excl)
+              ptr = transform_of(parent)
+              ent = pending.setdefault(ptr.path_id, [ptr, set()])
+              ent[1].add(transform_of(child).path_id)
+          def zx_sorted(lst):
+              return sorted(lst, key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
+          def pos3(go_):
+              p_ = read_obj(transform_of(go_)).m_LocalPosition
+              return {'x': float(p_.x), 'y': float(p_.y), 'z': float(p_.z)}
+          def set_pos(go_, pos_):
+              tf_ = transform_of(go_)
+              tt_ = tf_.read_typetree()
+              tt_['m_LocalPosition'] = dict(pos_)
+              tf_.save_typetree(tt_)
+          def build_ordered_rows():
+              print('rangees dans l ordre :', ORDER)
+              # 1) disposition de reference = la rangee "row with obstacle" de bonus_short (ground > 2) : 3 barrieres + 3 lignes de pieces
+              go_ref = find_go(FILLER_IDS['bonus_short'][1], 'routeChunk_default_bonus_short')
+              rnd_r = one(go_ref, 'random', 'bonus_short')
+              gr_r = one(rnd_r, 'ground_run', 'bonus_short > random')
+              gl_r = [g_ for g_ in children_of(gr_r) if name_of(g_) == 'ground']
+              if len(gl_r) != 1:
+                  die('bonus_short : %d "ground" (1 attendu)' % len(gl_r))
+              v2_r = one(gl_r[0], '2', 'bonus_short > ground')
+              ref_pl = zx_sorted([c_ for c_ in children_of(v2_r) if name_of(c_) == 'blocker_w_coins_group_place'])
+              ref_ln = zx_sorted([c_ for c_ in children_of(v2_r) if name_of(c_) == 'Coins (Line)'])
+              if len(ref_pl) != 3 or len(ref_ln) != 3:
+                  die('bonus_short > ground > 2 : %d barrieres / %d lignes de pieces (3 / 3 attendus)' % (len(ref_pl), len(ref_ln)))
+              ref_pl_pos = [pos3(c_) for c_ in ref_pl]
+              ref_ln_pos = [pos3(c_) for c_ in ref_ln]
+              rd_ = lambda p_: (round(p_['x'], 1), round(p_['y'], 1), round(p_['z'], 1))
+              print('  reference (bonus_short ground > 2) : barrieres', [rd_(p_) for p_ in ref_pl_pos])
+              print('  reference (bonus_short ground > 2) : lignes de pieces', [rd_(p_) for p_ in ref_ln_pos])
+              print('  position de ground / variante 2 dans bonus_short :', pos3(gl_r[0]), pos3(v2_r))
+              # 2) chunk hote (bonus_long) : que random > ground_run
+              keep_only(go_ch_long, {'random'}, FILLER)
+              rnd = one(go_ch_long, 'random', FILLER)
+              keep_only(rnd, {'ground_run'}, FILLER + ' > random')
+              gr = one(rnd, 'ground_run', FILLER + ' > random')
+              grounds = sorted([g_ for g_ in children_of(gr) if name_of(g_) == 'ground'], key=lambda g_: pos_xz(g_)[1])
+              if not grounds:
+                  die(FILLER + ' : aucun "ground"')
+              print('  %d segment(s) "ground" dans %s, z =' % (len(grounds), FILLER), [pos_xz(g_)[1] for g_ in grounds])
+              moved = set()
+              for i_, g_ in enumerate(grounds):
+                  kind = ORDER[i_ % len(ORDER)]
+                  kids = {name_of(c_): c_ for c_ in children_of(g_)}
+                  print('  segment %d (%s) : variantes %s' % (i_, kind, sorted(kids)))
+                  if '2' not in kids:
+                      die('segment %d : pas de variante 2' % i_)
+                  v2 = kids['2']
+                  lines = zx_sorted([c_ for c_ in children_of(v2) if name_of(c_) == 'Coins (Line)'])
+                  if len(lines) != 3:
+                      die('segment %d : %d lignes de pieces dans la variante 2 (3 attendues)' % (i_, len(lines)))
+                  pool = []
+                  for nm_ in ('3', '1', '4'):
+                      if nm_ in kids:
+                          pool += zx_sorted([c_ for c_ in children_of(kids[nm_]) if name_of(c_) == 'blocker_w_coins_group_place'])
+                  print('    barrieres disponibles dans les autres variantes : %d' % len(pool))
+                  if len(pool) < 3:
+                      die('segment %d : seulement %d barrieres a reutiliser (3 attendues)' % (i_, len(pool)))
+                  use = pool[:3]
+                  tf_v2 = transform_of(v2)
+                  tt_v2 = tf_v2.read_typetree()
+                  for c_ in use:
+                      tt_v2['m_Children'].append({'m_FileID': 0, 'm_PathID': transform_of(c_).path_id})
+                  tf_v2.save_typetree(tt_v2)
+                  for c_, pp_ in zip(use, ref_pl_pos):
+                      tf_c = transform_of(c_)
+                      t_c = tf_c.read_typetree()
+                      t_c['m_Father'] = {'m_FileID': 0, 'm_PathID': tf_v2.path_id}
+                      t_c['m_LocalPosition'] = dict(pp_)
+                      tf_c.save_typetree(t_c)
+                      moved.add(c_.path_id)
+                  for ln_, pp_ in zip(lines, ref_ln_pos):
+                      set_pos(ln_, pp_)
+                  for nm_, c_ in kids.items():
+                      if nm_ != '2':
+                          remove_ex(g_, c_, moved, 'segment %d > %s' % (i_, nm_))
+                  for k_, c_ in enumerate(use):
+                      BAR_JOBS.append((str(i_), k_, c_, kind))
+              print('  %d barrieres a traiter (%d segments x 3)' % (len(BAR_JOBS), len(grounds)))
           print('chunk', FILLER)
-          ground_chunk(go_ch_long, FILLER)
+          if BARRIER == 'rangees':
+              build_ordered_rows()
+          else:
+              ground_chunk(go_ch_long, FILLER)
           pruned_chunks = []
           if 'epic' in SEL[CHOICE]:
               print('chunk epic : on ne garde que roofRun (plus de groundRun)')
@@ -587,105 +687,20 @@ jobs:
               except Exception as e_:
                   die('rattachement de la barriere impossible (%r)' % (e_,))
               print('  barriere (pathID %d) : 2_tracks_start -> s-b-s-b, x=0 z=0' % go_bar.path_id)
-          BAR_JOBS = []
-          STOLEN = None
-          if BARRIER:
-              print('barrieres (%s) : preparation de la disposition' % BARRIER)
+          if BARRIER and BARRIER != 'rangees':
+              print('barrieres (%s) : preparation' % BARRIER)
               rnd_b = one(go_ch_long, 'random', 'bonus_short')
               gr_b = one(rnd_b, 'ground_run', 'bonus_short > random')
               grounds_b = [g_ for g_ in children_of(gr_b) if name_of(g_) == 'ground']
               if len(grounds_b) != 1:
                   die('bonus_short : %d "ground" (1 attendu)' % len(grounds_b))
-              g1 = grounds_b[0]
-              def places_of(node_):
-                  ps_ = [c_ for c_ in children_of(node_) if name_of(c_) == 'blocker_w_coins_group_place']
-                  ps_.sort(key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
-                  return ps_
-              def pos3(go_):
-                  p_ = read_obj(transform_of(go_)).m_LocalPosition
-                  return {'x': float(p_.x), 'y': float(p_.y), 'z': float(p_.z)}
-              def set_pos(go_, pos_):
-                  tf_ = transform_of(go_)
-                  tt_ = tf_.read_typetree()
-                  tt_['m_LocalPosition'] = dict(pos_)
-                  tf_.save_typetree(tt_)
-              if BARRIER != 'rangees':
-                  n2_ = one(g1, '2', 'bonus_short > ground')
-                  ps_ = places_of(n2_)
-                  if not ps_:
-                      die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
-                  for k_, c_ in enumerate(ps_):
-                      kd_ = ['roll', 'standard', 'jump'][k_ % 3] if BARRIER == 'alternee' else BARRIER
-                      BAR_JOBS.append(('2', k_, c_, kd_))
-              else:
-                  # une rangee = UNE variante du sol. Les 3 variantes recoivent la disposition de la variante 2
-                  # (3 barrieres reparties) : variante 1 = roll, variante 2 = standard, variante 3 = jump
-                  n1_ = one(g1, '1', 'bonus_short > ground')
-                  n2_ = one(g1, '2', 'bonus_short > ground')
-                  n3_ = one(g1, '3', 'bonus_short > ground')
-                  ref_ = places_of(n2_)
-                  p1_ = places_of(n1_)
-                  p3_ = places_of(n3_)
-                  print('  barrieres par variante : 1 -> %d, 2 -> %d, 3 -> %d' % (len(p1_), len(ref_), len(p3_)))
-                  if len(ref_) != 3 or len(p3_) != 3 or len(p1_) != 2:
-                      die('nombre de barrieres inattendu par variante (attendu 2 / 3 / 3)')
-                  ref_pos = [pos3(c_) for c_ in ref_]
-                  print('  disposition de la variante 2 (x,y,z) :', [(round(p_['x'], 1), round(p_['y'], 1), round(p_['z'], 1)) for p_ in ref_pos])
-                  for c_, pp_ in zip(p3_, ref_pos):
-                      set_pos(c_, pp_)
-                  for c_, pp_ in zip(p1_, ref_pos[:2]):
-                      set_pos(c_, pp_)
-                  # il manque une barriere a la variante 1 : on en prend une dans bonus_long (non utilise dans ce mode)
-                  go_ch_bl = find_go(FILLER_IDS['bonus_long'][1], 'routeChunk_default_bonus_long')
-                  rnd_l = one(go_ch_bl, 'random', 'bonus_long')
-                  gr_l = one(rnd_l, 'ground_run', 'bonus_long > random')
-                  cand_ = None
-                  for gl_ in children_of(gr_l):
-                      if name_of(gl_) != 'ground':
-                          continue
-                      for vl_ in children_of(gl_):
-                          for cl_ in children_of(vl_):
-                              if cand_ is None and name_of(cl_) == 'blocker_w_coins_group_place':
-                                  cand_ = (cl_, vl_)
-                  if cand_ is None:
-                      die('bonus_long : aucun blocker_w_coins_group_place a prendre')
-                  STOLEN, old_parent = cand_
-                  print('  3e barriere de la variante 1 : prise dans bonus_long (pathID %d)' % STOLEN.path_id)
-                  def drop_coins_and_add(node_, add_go):
-                      # retire les lignes de pieces "Coins (Line)" de la rangee (elles ne collent plus a la nouvelle disposition)
-                      tf_n = transform_of(node_)
-                      kill = set()
-                      for c_ in children_of(node_):
-                          if name_of(c_) == 'Coins (Line)':
-                              collect(c_)
-                              kill.add(transform_of(c_).path_id)
-                      tt_ = tf_n.read_typetree()
-                      before_ = len(tt_['m_Children'])
-                      tt_['m_Children'] = [c_ for c_ in tt_['m_Children'] if c_['m_PathID'] not in kill]
-                      if len(tt_['m_Children']) != before_ - len(kill):
-                          die('lignes de pieces non retirees')
-                      if add_go is not None:
-                          tt_['m_Children'].append({'m_FileID': 0, 'm_PathID': transform_of(add_go).path_id})
-                      tf_n.save_typetree(tt_)
-                      return len(kill)
-                  tf_s = transform_of(STOLEN)
-                  tf_old = transform_of(old_parent)
-                  ent_o = pending.setdefault(tf_old.path_id, [tf_old, set()])
-                  ent_o[1].add(tf_s.path_id)
-                  k1_ = drop_coins_and_add(n1_, STOLEN)
-                  tt_s = tf_s.read_typetree()
-                  tt_s['m_Father'] = {'m_FileID': 0, 'm_PathID': transform_of(n1_).path_id}
-                  tt_s['m_LocalPosition'] = dict(ref_pos[2])
-                  tf_s.save_typetree(tt_s)
-                  k3_ = drop_coins_and_add(n3_, None)
-                  print('  lignes de pieces retirees : variante 1 -> %d, variante 3 -> %d' % (k1_, k3_))
-                  for k_, c_ in enumerate(p1_ + [STOLEN]):
-                      BAR_JOBS.append(('1', k_, c_, 'roll'))
-                  for k_, c_ in enumerate(ref_):
-                      BAR_JOBS.append(('2', k_, c_, 'standard'))
-                  for k_, c_ in enumerate(p3_):
-                      BAR_JOBS.append(('3', k_, c_, 'jump'))
-              print('  %d barriere(s) a traiter' % len(BAR_JOBS))
+              n2_ = one(grounds_b[0], '2', 'bonus_short > ground')
+              ps_ = zx_sorted([c_ for c_ in children_of(n2_) if name_of(c_) == 'blocker_w_coins_group_place'])
+              if not ps_:
+                  die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
+              for k_, c_ in enumerate(ps_):
+                  kd_ = ['roll', 'standard', 'jump'][k_ % 3] if BARRIER == 'alternee' else BARRIER
+                  BAR_JOBS.append(('2', k_, c_, kd_))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -759,8 +774,8 @@ jobs:
                           set_raw(mo_, bytes(raw_p))
                   first = False
                   if n_rep == 0:
-                      die('blocker_w_coins_group_place (variante %s, #%d) : aucun pointeur vers blocker_w_coins_group trouve (voir la liste ci-dessus)' % (v_, k_))
-                  print('  variante %s, barriere %d (pathID %d) -> %s avec pieces' % (v_, k_, pl_.path_id, kind))
+                      die('blocker_w_coins_group_place (segment %s, #%d) : aucun pointeur vers blocker_w_coins_group trouve (voir la liste ci-dessus)' % (v_, k_))
+                  print('  segment/variante %s, barriere %d (pathID %d) -> %s avec pieces' % (v_, k_, pl_.path_id, kind))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
@@ -769,40 +784,6 @@ jobs:
               die('bonus_long : liste _trackObjects non retrouvee (%s)' % (cands,))
           new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
           print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
-          if STOLEN is not None:
-              place_set = set()
-              for v_, k_, c_, kd_ in BAR_JOBS:
-                  if c_.path_id == STOLEN.path_id:
-                      continue
-                  place_set.add(c_.path_id)
-                  place_set.add(transform_of(c_).path_id)
-                  for tn_, o_ in comp_list(read_obj(c_)):
-                      place_set.add(o_.path_id)
-              raw_b = bytes(raw)
-              q_t = cands[0]
-              pids_t = [struct.unpack_from('<iq', raw_b, q_t + 4 + 12 * k_)[1] for k_ in range(n_old)]
-              ov_t = [p_ for p_ in pids_t if p_ in place_set]
-              t_set = {objs[p_].type.name for p_ in ov_t}
-              print('  liste du chunk : %d entrees, %d sont des barrieres deja la, types %s' % (n_old, len(ov_t), sorted(t_set)))
-              if len(t_set) != 1:
-                  die('barriere ajoutee : type de la liste non determine (%s)' % sorted(t_set))
-              t0_t = t_set.pop()
-              if t0_t == 'GameObject':
-                  new_pid_t = STOLEN.path_id
-              elif t0_t == 'Transform':
-                  new_pid_t = transform_of(STOLEN).path_id
-              elif t0_t == 'MonoBehaviour':
-                  sc_set = {struct.unpack_from('<iq', bytes(objs[p_].get_raw_data()), 16) for p_ in ov_t}
-                  cm_ = [o_ for tn_, o_ in comp_list(read_obj(STOLEN)) if tn_ == 'MonoBehaviour' and struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16) in sc_set]
-                  print('  scripts listes :', sorted(sc_set))
-                  if len(cm_) != 1:
-                      die('barriere ajoutee : %d MonoBehaviour avec le script de la liste (1 attendu)' % len(cm_))
-                  new_pid_t = cm_[0].path_id
-              else:
-                  die('barriere ajoutee : type inattendu %s' % t0_t)
-              nb_ = struct.unpack_from('<i', new_raw, q_t)[0]
-              new_raw = new_raw[:q_t] + w_i32(nb_ + 1) + new_raw[q_t + 4:q_t + 4 + 12 * nb_] + w_pptr((0, new_pid_t)) + new_raw[q_t + 4 + 12 * nb_:]
-              print('  _trackObjects (%s) : barriere ajoutee, %d -> %d' % (t0_t, nb_, nb_ + 1))
           set_raw(mb, new_raw)
           if 'bsb' in SEL[CHOICE]:
               mb_c = mono_of(go_ch_b)
