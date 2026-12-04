@@ -19,6 +19,7 @@ on:
         type: choice
         options:
           - epic_seulement
+          - barriere_trains
           - ramp2_puis_obstacles
           - ramp2_seulement
           - track1_seulement
@@ -229,6 +230,7 @@ jobs:
               'epic': (0, 'CHUNK?routeChunk_default_epic'),
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
+              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_b-s-b'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
@@ -238,6 +240,7 @@ jobs:
           SEL = {
               'epic_seulement': ['epic'],
               'ramp2_puis_obstacles': ['ramp2'],
+              'barriere_trains': ['bsb'],
               'ramp2_seulement': ['ramp2'],
               'track1_seulement': ['track1'],
               'ramp2_et_track1': ['ramp2', 'track1'],
@@ -468,6 +471,19 @@ jobs:
               if not kept:
                   die('%s : plus aucun enfant (%s)' % (label, sorted(names)))
               return kept
+          def pos_xz(go):
+              p = read_obj(transform_of(go)).m_LocalPosition
+              return int(round(p.x)), int(round(p.z))
+          def keep_where(go, pred, label, expected):
+              kept = 0
+              for c in children_of(go):
+                  x_, z_ = pos_xz(c)
+                  if pred(name_of(c), x_, z_):
+                      kept += 1
+                  else:
+                      remove(go, c, '%s > %s (x=%d z=%d)' % (label, name_of(c), x_, z_))
+              if kept != expected:
+                  die('%s : %d element(s) gardes (%d attendus)' % (label, kept, expected))
           GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
           if GVS in ('', 'auto'):
               GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
@@ -510,6 +526,15 @@ jobs:
               keep_only(rc, {'3'}, 'short_1_track > random_coins')
               one(rc, '3', 'short_1_track > random_coins')
               pruned_chunks.append(go_ch_t1)
+          if 'bsb' in SEL[CHOICE]:
+              print('chunk b-s-b : une barriere au milieu + un train a gauche et a droite')
+              go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_b-s-b')
+              keep_only(go_ch_b, {'mirror', 'PickupSpawnPoint(Medium)', 'PickupSpawnPoint(Easy)'}, 'b-s-b')
+              mir = one(go_ch_b, 'mirror', 'b-s-b')
+              keep_where(mir, lambda n_, x_, z_: n_ in ('coins', 'coins_mirror')
+                         or (n_ == 'trains_3_group_place' and ((x_ == -20 and z_ == 0) or (x_ == 20 and z_ == 30)))
+                         or (n_ == 'blocker_group_place' and x_ == 0 and z_ == 90), 'b-s-b > mirror', 5)
+              pruned_chunks.append(go_ch_b)
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -624,6 +649,8 @@ jobs:
                   for c in children_of(go_reader):
                       show(c, d + 1, maxd)
           show(objs[go_ch_long.path_id], 0, 5)
+          for go_pc in pruned_chunks:
+              show(objs[go_pc.path_id], 0, 5)
           # ---------- 5) reconstruction de l'IPA ----------
           with zipfile.ZipFile('game_tm.ipa', 'w') as zo:
               for item in z.infolist():
