@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + menu Debug)
+name: Mods IPA (patterns en boucle + barrieres roll/jump/standard + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +28,9 @@ on:
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
+          - rangee_barriere_roll
+          - rangee_barriere_jump
+          - rangee_barriere_standard
         default: epic_seulement
       intercalaire:
         type: boolean
@@ -237,6 +240,7 @@ jobs:
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
               'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
+              'bonus_short': (6426, 'routeSection_default_bonus_short'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
@@ -254,6 +258,9 @@ jobs:
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
+              'rangee_barriere_roll': ['bonus_short'],
+              'rangee_barriere_jump': ['bonus_short'],
+              'rangee_barriere_standard': ['bonus_short'],
           }
           LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
           if LIBRE:
@@ -264,6 +271,9 @@ jobs:
               die('chunk_choice inconnu : %s' % CHOICE)
           TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
+          BARRIER = CHOICE[len('rangee_barriere_'):] if CHOICE.startswith('rangee_barriere_') else ''
+          if BARRIER:
+              FILLER = 'bonus_short'
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -576,6 +586,79 @@ jobs:
                   die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
               reader.set_raw_data(data)
           ids = set(objs.keys())
+
+          if BARRIER:
+              print('rangee de barrieres : bonus_short > ground > 2 : blocker_w_coins -> blocker_%s' % BARRIER)
+              def ptr_info(pid_):
+                  o_ = objs.get(pid_)
+                  if o_ is None:
+                      return '?'
+                  if o_.type.name == 'GameObject':
+                      return 'GameObject ' + name_of(o_)
+                  info_ = o_.type.name
+                  try:
+                      rg_ = bytes(o_.get_raw_data())
+                      f_, pg_ = struct.unpack_from('<iq', rg_, 0)
+                      if f_ == 0 and pg_ in objs and objs[pg_].type.name == 'GameObject':
+                          info_ += ' de ' + name_of(objs[pg_])
+                  except Exception:
+                      pass
+                  return info_
+              src_g = find_go(0, 'blocker_w_coins_group')
+              dst_g = find_go(0, 'blocker_%s_group' % BARRIER)
+              print('  groupe source pathID %d (blocker_w_coins_group), groupe cible pathID %d (blocker_%s_group)' % (src_g.path_id, dst_g.path_id, BARRIER))
+              pmap = {src_g.path_id: dst_g.path_id}
+              dst_comps = comp_list(read_obj(dst_g))
+              for tn_, o_ in comp_list(read_obj(src_g)):
+                  if tn_ in ('Transform', 'RectTransform'):
+                      m_ = [d_ for dn_, d_ in dst_comps if dn_ == tn_]
+                      if len(m_) == 1:
+                          pmap[o_.path_id] = m_[0].path_id
+                  elif tn_ == 'MonoBehaviour':
+                      sc_ = struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16)
+                      m_ = [d_ for dn_, d_ in dst_comps if dn_ == 'MonoBehaviour' and struct.unpack_from('<iq', bytes(d_.get_raw_data()), 16) == sc_]
+                      if len(m_) == 1:
+                          pmap[o_.path_id] = m_[0].path_id
+                      else:
+                          print('  (MonoBehaviour %d du groupe source : %d equivalent(s) dans le groupe cible)' % (o_.path_id, len(m_)))
+              print('  correspondances source -> cible :', pmap)
+              rnd_b = one(go_ch_long, 'random', 'bonus_short')
+              gr_b = one(rnd_b, 'ground_run', 'bonus_short > random')
+              places = []
+              for g_ in children_of(gr_b):
+                  if name_of(g_) != 'ground':
+                      continue
+                  n2_ = one(g_, '2', 'bonus_short > ground')
+                  for c_ in children_of(n2_):
+                      if name_of(c_) == 'blocker_w_coins_group_place':
+                          places.append(c_)
+              if not places:
+                  die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
+              print('  %d blocker_w_coins_group_place a remplacer' % len(places))
+              for k_, pl_ in enumerate(places):
+                  n_rep = 0
+                  for tn_, mo_ in comp_list(read_obj(pl_)):
+                      if tn_ != 'MonoBehaviour':
+                          continue
+                      raw_p = bytearray(mo_.get_raw_data())
+                      _, _, _, p0 = parse_header(raw_p)
+                      if k_ == 0:
+                          for q_ in range(p0, len(raw_p) - 11, 4):
+                              f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
+                              if f_ == 0 and pid_ in objs:
+                                  print('    pointeur @%d -> %d (%s)' % (q_, pid_, ptr_info(pid_)))
+                      changed = False
+                      for q_ in range(p0, len(raw_p) - 11, 4):
+                          f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
+                          if f_ == 0 and pid_ in pmap:
+                              struct.pack_into('<q', raw_p, q_ + 4, pmap[pid_])
+                              n_rep += 1
+                              changed = True
+                      if changed:
+                          set_raw(mo_, bytes(raw_p))
+                  if n_rep == 0:
+                      die('blocker_w_coins_group_place #%d : aucun pointeur vers blocker_w_coins_group trouve (voir la liste des pointeurs ci-dessus)' % k_)
+                  print('  barriere %d (pathID %d) : %d pointeur(s) change(s) -> blocker_%s_group' % (k_, pl_.path_id, n_rep, BARRIER))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
@@ -685,7 +768,7 @@ jobs:
           if len(filler) != 1:
               die('groupe special : %s trouve %d fois (%s)' % (FILLER, len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
-          if CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true':
+          if (CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true') and not BARRIER:
               new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
           else:
               new_items = [(it_[0], w, it_[2]) for it_ in target_items]
