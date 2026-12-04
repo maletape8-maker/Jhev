@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + rangees de barrieres dans l'ordre + menu Debug)
+name: Mods IPA (patterns en boucle + groupe de barrieres unique + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -28,11 +28,9 @@ on:
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
-          - rangees_dans_l_ordre
-          - rangee_barriere_alternee
-          - rangee_barriere_roll
-          - rangee_barriere_jump
-          - rangee_barriere_standard
+          - groupe_unique_roll
+          - groupe_unique_jump
+          - groupe_unique_standard
         default: epic_seulement
       intercalaire:
         type: boolean
@@ -243,7 +241,6 @@ jobs:
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
               'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
               'bonus_short': (6426, 'routeSection_default_bonus_short'),
-              'bonus_long': (5537, 'routeSection_default_bonus_long'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
@@ -261,11 +258,9 @@ jobs:
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
-              'rangees_dans_l_ordre': ['bonus_long'],
-              'rangee_barriere_alternee': ['bonus_short'],
-              'rangee_barriere_roll': ['bonus_short'],
-              'rangee_barriere_jump': ['bonus_short'],
-              'rangee_barriere_standard': ['bonus_short'],
+              'groupe_unique_roll': ['bonus_short'],
+              'groupe_unique_jump': ['bonus_short'],
+              'groupe_unique_standard': ['bonus_short'],
           }
           LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
           if LIBRE:
@@ -276,18 +271,10 @@ jobs:
               die('chunk_choice inconnu : %s' % CHOICE)
           TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
-          # ORDRE DES RANGEES (rangees_dans_l_ordre) : modifie cette ligne pour changer l'ordre
-          #   jump = "grande barriere", roll = "open" (on descend), standard = "closed"
-          ORDER = ['jump', 'roll', 'standard']
-          if CHOICE == 'rangees_dans_l_ordre':
-              BARRIER = 'rangees'
-              FILLER = 'bonus_long'
-          elif CHOICE.startswith('rangee_barriere_'):
-              BARRIER = CHOICE[len('rangee_barriere_'):]
+          UNIQUE_KIND = CHOICE[len('groupe_unique_'):] if CHOICE.startswith('groupe_unique_') else ''
+          BARRIER = UNIQUE_KIND
+          if UNIQUE_KIND:
               FILLER = 'bonus_short'
-          else:
-              BARRIER = ''
-          BAR_JOBS = []
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -543,103 +530,8 @@ jobs:
               if n == 0:
                   die(label + ' : aucun "ground"')
               print('  %s : %d "ground" traites' % (label, n))
-          def collect_ex(go_reader, excl):
-              if go_reader.path_id in excl:
-                  return
-              dead.add(go_reader.path_id)
-              for tname, o in comp_list(read_obj(go_reader)):
-                  dead.add(o.path_id)
-              for c in children_of(go_reader):
-                  collect_ex(c, excl)
-          def remove_ex(parent, child, excl, label):
-              print('  suppression :', label, '(pathID %d)' % child.path_id)
-              collect_ex(child, excl)
-              ptr = transform_of(parent)
-              ent = pending.setdefault(ptr.path_id, [ptr, set()])
-              ent[1].add(transform_of(child).path_id)
-          def zx_sorted(lst):
-              return sorted(lst, key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
-          def pos3(go_):
-              p_ = read_obj(transform_of(go_)).m_LocalPosition
-              return {'x': float(p_.x), 'y': float(p_.y), 'z': float(p_.z)}
-          def set_pos(go_, pos_):
-              tf_ = transform_of(go_)
-              tt_ = tf_.read_typetree()
-              tt_['m_LocalPosition'] = dict(pos_)
-              tf_.save_typetree(tt_)
-          def build_ordered_rows():
-              print('rangees dans l ordre :', ORDER)
-              # 1) disposition de reference = la rangee "row with obstacle" de bonus_short (ground > 2) : 3 barrieres + 3 lignes de pieces
-              go_ref = find_go(FILLER_IDS['bonus_short'][1], 'routeChunk_default_bonus_short')
-              rnd_r = one(go_ref, 'random', 'bonus_short')
-              gr_r = one(rnd_r, 'ground_run', 'bonus_short > random')
-              gl_r = [g_ for g_ in children_of(gr_r) if name_of(g_) == 'ground']
-              if len(gl_r) != 1:
-                  die('bonus_short : %d "ground" (1 attendu)' % len(gl_r))
-              v2_r = one(gl_r[0], '2', 'bonus_short > ground')
-              ref_pl = zx_sorted([c_ for c_ in children_of(v2_r) if name_of(c_) == 'blocker_w_coins_group_place'])
-              ref_ln = zx_sorted([c_ for c_ in children_of(v2_r) if name_of(c_) == 'Coins (Line)'])
-              if len(ref_pl) != 3 or len(ref_ln) != 3:
-                  die('bonus_short > ground > 2 : %d barrieres / %d lignes de pieces (3 / 3 attendus)' % (len(ref_pl), len(ref_ln)))
-              ref_pl_pos = [pos3(c_) for c_ in ref_pl]
-              ref_ln_pos = [pos3(c_) for c_ in ref_ln]
-              rd_ = lambda p_: (round(p_['x'], 1), round(p_['y'], 1), round(p_['z'], 1))
-              print('  reference (bonus_short ground > 2) : barrieres', [rd_(p_) for p_ in ref_pl_pos])
-              print('  reference (bonus_short ground > 2) : lignes de pieces', [rd_(p_) for p_ in ref_ln_pos])
-              print('  position de ground / variante 2 dans bonus_short :', pos3(gl_r[0]), pos3(v2_r))
-              # 2) chunk hote (bonus_long) : que random > ground_run
-              keep_only(go_ch_long, {'random'}, FILLER)
-              rnd = one(go_ch_long, 'random', FILLER)
-              keep_only(rnd, {'ground_run'}, FILLER + ' > random')
-              gr = one(rnd, 'ground_run', FILLER + ' > random')
-              grounds = sorted([g_ for g_ in children_of(gr) if name_of(g_) == 'ground'], key=lambda g_: pos_xz(g_)[1])
-              if not grounds:
-                  die(FILLER + ' : aucun "ground"')
-              print('  %d segment(s) "ground" dans %s, z =' % (len(grounds), FILLER), [pos_xz(g_)[1] for g_ in grounds])
-              moved = set()
-              for i_, g_ in enumerate(grounds):
-                  kind = ORDER[i_ % len(ORDER)]
-                  kids = {name_of(c_): c_ for c_ in children_of(g_)}
-                  print('  segment %d (%s) : variantes %s' % (i_, kind, sorted(kids)))
-                  if '2' not in kids:
-                      die('segment %d : pas de variante 2' % i_)
-                  v2 = kids['2']
-                  lines = zx_sorted([c_ for c_ in children_of(v2) if name_of(c_) == 'Coins (Line)'])
-                  if len(lines) != 3:
-                      die('segment %d : %d lignes de pieces dans la variante 2 (3 attendues)' % (i_, len(lines)))
-                  pool = []
-                  for nm_ in ('3', '1', '4'):
-                      if nm_ in kids:
-                          pool += zx_sorted([c_ for c_ in children_of(kids[nm_]) if name_of(c_) == 'blocker_w_coins_group_place'])
-                  print('    barrieres disponibles dans les autres variantes : %d' % len(pool))
-                  if len(pool) < 3:
-                      die('segment %d : seulement %d barrieres a reutiliser (3 attendues)' % (i_, len(pool)))
-                  use = pool[:3]
-                  tf_v2 = transform_of(v2)
-                  tt_v2 = tf_v2.read_typetree()
-                  for c_ in use:
-                      tt_v2['m_Children'].append({'m_FileID': 0, 'm_PathID': transform_of(c_).path_id})
-                  tf_v2.save_typetree(tt_v2)
-                  for c_, pp_ in zip(use, ref_pl_pos):
-                      tf_c = transform_of(c_)
-                      t_c = tf_c.read_typetree()
-                      t_c['m_Father'] = {'m_FileID': 0, 'm_PathID': tf_v2.path_id}
-                      t_c['m_LocalPosition'] = dict(pp_)
-                      tf_c.save_typetree(t_c)
-                      moved.add(c_.path_id)
-                  for ln_, pp_ in zip(lines, ref_ln_pos):
-                      set_pos(ln_, pp_)
-                  for nm_, c_ in kids.items():
-                      if nm_ != '2':
-                          remove_ex(g_, c_, moved, 'segment %d > %s' % (i_, nm_))
-                  for k_, c_ in enumerate(use):
-                      BAR_JOBS.append((str(i_), k_, c_, kind))
-              print('  %d barrieres a traiter (%d segments x 3)' % (len(BAR_JOBS), len(grounds)))
           print('chunk', FILLER)
-          if BARRIER == 'rangees':
-              build_ordered_rows()
-          else:
-              ground_chunk(go_ch_long, FILLER)
+          ground_chunk(go_ch_long, FILLER)
           pruned_chunks = []
           if 'epic' in SEL[CHOICE]:
               print('chunk epic : on ne garde que roofRun (plus de groundRun)')
@@ -687,20 +579,29 @@ jobs:
               except Exception as e_:
                   die('rattachement de la barriere impossible (%r)' % (e_,))
               print('  barriere (pathID %d) : 2_tracks_start -> s-b-s-b, x=0 z=0' % go_bar.path_id)
-          if BARRIER and BARRIER != 'rangees':
-              print('barrieres (%s) : preparation' % BARRIER)
-              rnd_b = one(go_ch_long, 'random', 'bonus_short')
-              gr_b = one(rnd_b, 'ground_run', 'bonus_short > random')
-              grounds_b = [g_ for g_ in children_of(gr_b) if name_of(g_) == 'ground']
-              if len(grounds_b) != 1:
-                  die('bonus_short : %d "ground" (1 attendu)' % len(grounds_b))
-              n2_ = one(grounds_b[0], '2', 'bonus_short > ground')
-              ps_ = zx_sorted([c_ for c_ in children_of(n2_) if name_of(c_) == 'blocker_w_coins_group_place'])
-              if not ps_:
-                  die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
-              for k_, c_ in enumerate(ps_):
-                  kd_ = ['roll', 'standard', 'jump'][k_ % 3] if BARRIER == 'alternee' else BARRIER
-                  BAR_JOBS.append(('2', k_, c_, kd_))
+          if UNIQUE_KIND:
+              # blocker_w_coins_group = 3 sous-groupes (1, 2, 3) = 3 barrieres avec leurs pieces, tires au hasard.
+              # On ne garde que celui du type choisi : le tirage au hasard n'a plus qu'un seul resultat possible.
+              src_g = find_go(0, 'blocker_w_coins_group')
+              kids_g = children_of(src_g)
+              print('blocker_w_coins_group : sous-groupes', [name_of(k_) for k_ in kids_g])
+              keep_g = [k_ for k_ in kids_g if any(name_of(c_) == 'blocker_%s_group_place' % UNIQUE_KIND for c_ in children_of(k_))]
+              if len(keep_g) != 1:
+                  die('blocker_w_coins_group : %d sous-groupe(s) avec blocker_%s_group_place (1 attendu)' % (len(keep_g), UNIQUE_KIND))
+              print('  on garde le sous-groupe "%s" (%s + ses pieces)' % (name_of(keep_g[0]), UNIQUE_KIND))
+              for k_ in kids_g:
+                  if k_.path_id != keep_g[0].path_id:
+                      remove(src_g, k_, 'blocker_w_coins_group > %s' % name_of(k_))
+              try:
+                  tt_k = keep_g[0].read_typetree()
+                  if not tt_k.get('m_IsActive', 1):
+                      tt_k['m_IsActive'] = 1
+                      keep_g[0].save_typetree(tt_k)
+                      print('  (le sous-groupe garde etait inactif : active)')
+              except SystemExit:
+                  raise
+              except Exception as e_:
+                  print('  (m_IsActive non lu : %r)' % (e_,))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -709,73 +610,6 @@ jobs:
                   die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
               reader.set_raw_data(data)
           ids = set(objs.keys())
-
-          if BARRIER:
-              print('barrieres (%s) : blocker_w_coins_group_place -> sous-groupe barriere+pieces' % BARRIER)
-              def ptr_info(pid_):
-                  o_ = objs.get(pid_)
-                  if o_ is None:
-                      return '?'
-                  if o_.type.name == 'GameObject':
-                      return 'GameObject ' + name_of(o_)
-                  info_ = o_.type.name
-                  try:
-                      rg_ = bytes(o_.get_raw_data())
-                      f_, pg_ = struct.unpack_from('<iq', rg_, 0)
-                      if f_ == 0 and pg_ in objs and objs[pg_].type.name == 'GameObject':
-                          info_ += ' de ' + name_of(objs[pg_])
-                  except Exception:
-                      pass
-                  return info_
-              src_g = find_go(0, 'blocker_w_coins_group')
-              def make_pmap(kind):
-                  # blocker_w_coins_group = sous-groupes "1" / "2" / "3" : chacun = une barriere + SES pieces
-                  kids = [k_ for k_ in children_of(src_g) if any(name_of(c_) == 'blocker_%s_group_place' % kind for c_ in children_of(k_))]
-                  if len(kids) != 1:
-                      die('blocker_w_coins_group : %d sous-groupe(s) avec blocker_%s_group_place (1 attendu)' % (len(kids), kind))
-                  kid = kids[0]
-                  print('  %s -> sous-groupe "%s" (pathID %d) de blocker_w_coins_group (barriere + pieces)' % (kind, name_of(kid), kid.path_id))
-                  try:
-                      tt_k = kid.read_typetree()
-                      if not tt_k.get('m_IsActive', 1):
-                          tt_k['m_IsActive'] = 1
-                          kid.save_typetree(tt_k)
-                          print('    (le sous-groupe etait inactif : active)')
-                  except SystemExit:
-                      raise
-                  except Exception as e_:
-                      print('    (m_IsActive non lu : %r)' % (e_,))
-                  pm = {src_g.path_id: kid.path_id, transform_of(src_g).path_id: transform_of(kid).path_id}
-                  print('  correspondances %s :' % kind, pm)
-                  return pm
-              PM = {k_: make_pmap(k_) for k_ in sorted({j_[3] for j_ in BAR_JOBS})}
-              first = True
-              for v_, k_, pl_, kind in BAR_JOBS:
-                  pmap = PM[kind]
-                  n_rep = 0
-                  for tn_, mo_ in comp_list(read_obj(pl_)):
-                      if tn_ != 'MonoBehaviour':
-                          continue
-                      raw_p = bytearray(mo_.get_raw_data())
-                      _, _, _, p0 = parse_header(raw_p)
-                      if first:
-                          for q_ in range(p0, len(raw_p) - 11, 4):
-                              f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
-                              if f_ == 0 and pid_ in objs:
-                                  print('    pointeur @%d -> %d (%s)' % (q_, pid_, ptr_info(pid_)))
-                      changed = False
-                      for q_ in range(p0, len(raw_p) - 11, 4):
-                          f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
-                          if f_ == 0 and pid_ in pmap:
-                              struct.pack_into('<q', raw_p, q_ + 4, pmap[pid_])
-                              n_rep += 1
-                              changed = True
-                      if changed:
-                          set_raw(mo_, bytes(raw_p))
-                  first = False
-                  if n_rep == 0:
-                      die('blocker_w_coins_group_place (segment %s, #%d) : aucun pointeur vers blocker_w_coins_group trouve (voir la liste ci-dessus)' % (v_, k_))
-                  print('  segment/variante %s, barriere %d (pathID %d) -> %s avec pieces' % (v_, k_, pl_.path_id, kind))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
