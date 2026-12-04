@@ -226,6 +226,7 @@ jobs:
               return bytes(b), a
           # ===================== Pattern en boucle =====================
           import UnityPy, zipfile, os, re, sys
+          sys.stderr = sys.stdout
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
           ALL_T = {
@@ -586,14 +587,32 @@ jobs:
               mb_c = mono_of(go_ch_b)
               raw_c = bytes(mb_c.get_raw_data())
               cands_c = find_track_list(raw_c, ids)
-              if len(cands_c) != 1:
-                  die('s-b-s-b : liste _trackObjects non retrouvee (%s)' % (cands_c,))
-              q0 = cands_c[0]
-              n0 = struct.unpack_from('<i', raw_c, q0)[0]
-              types_c = {objs[struct.unpack_from('<iq', raw_c, q0 + 4 + 12 * k_)[1]].type.name for k_ in range(n0)}
-              if len(types_c) != 1:
-                  die('s-b-s-b : _trackObjects de types mixtes %s' % sorted(types_c))
-              t0 = types_c.pop()
+              child_set = set()
+              for c_ in children_of(go_ch_b):
+                  if c_.path_id == go_bar.path_id:
+                      continue
+                  child_set.add(c_.path_id)
+                  child_set.add(transform_of(c_).path_id)
+                  for tn_, o_ in comp_list(read_obj(c_)):
+                      child_set.add(o_.path_id)
+              info_c = []
+              for q0 in cands_c:
+                  n0 = struct.unpack_from('<i', raw_c, q0)[0]
+                  pids_c = [struct.unpack_from('<iq', raw_c, q0 + 4 + 12 * k_)[1] for k_ in range(n0)]
+                  ov = sum(1 for p_ in pids_c if p_ in child_set)
+                  tys = sorted({objs[p_].type.name for p_ in pids_c})
+                  print('  candidat liste @%d : n=%d, recouvrement avec les enfants=%d, types=%s' % (q0, n0, ov, tys))
+                  info_c.append((ov, n0, q0, pids_c))
+              if not info_c:
+                  die('s-b-s-b : aucune liste _trackObjects trouvee')
+              best_c = max(info_c, key=lambda i_: (i_[0], i_[1]))
+              if best_c[0] == 0:
+                  die('s-b-s-b : aucune liste ne recouvre les enfants du chunk')
+              q0, n0, pids_c = best_c[2], best_c[1], best_c[3]
+              ov_types = {objs[p_].type.name for p_ in pids_c if p_ in child_set}
+              if len(ov_types) != 1:
+                  die('s-b-s-b : _trackObjects de types mixtes %s' % sorted(ov_types))
+              t0 = ov_types.pop()
               if t0 == 'GameObject':
                   new_pid = go_bar.path_id
               elif t0 == 'Transform':
@@ -713,7 +732,7 @@ jobs:
           os.replace('game_tm.ipa', 'game.ipa')
           print('game.ipa mis a jour : pattern en boucle applique.')
           PYEOF
-          python3 training.py
+          python3 -u training.py
       - name: Debloquer le menu Debug
         if: ${{ inputs.unlock_debug }}
         run: |
@@ -796,7 +815,7 @@ jobs:
           os.replace('game_dbg.ipa', 'game.ipa')
           print('game.ipa mis a jour : menu Debug debloque.')
           PYEOF
-          python3 debug_patch.py
+          python3 -u debug_patch.py
       - uses: actions/upload-artifact@v5
         with:
           name: game-modded
