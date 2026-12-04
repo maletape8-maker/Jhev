@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + groupe de barrieres unique + menu Debug)
+name: Mods IPA (patterns en boucle + barrieres alternees + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -31,6 +31,7 @@ on:
           - groupe_unique_roll
           - groupe_unique_jump
           - groupe_unique_standard
+          - groupe_alterne
         default: epic_seulement
       intercalaire:
         type: boolean
@@ -55,6 +56,10 @@ on:
         description: "Pour tester un chunk precis : ecris son nom sans le prefixe routeChunk_default_ (ex: 4_units_3_tracks_s-b-s-b). Vide = on utilise chunk_choice"
         required: false
         default: ""
+      ordre_alterne:
+        description: "Pour groupe_alterne : ordre des barrieres le long de la piste (roll, jump, standard), repete en boucle"
+        required: false
+        default: "roll,jump,standard"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -108,6 +113,7 @@ jobs:
           CHUNK_LIBRE: ${{ inputs.chunk_libre }}
           GROUND_VARIANTS: ${{ inputs.variantes_sol }}
           FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
+          ORDRE_ALTERNE: ${{ inputs.ordre_alterne }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -261,6 +267,7 @@ jobs:
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
+              'groupe_alterne': ['bonus_short'],
           }
           LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
           if LIBRE:
@@ -273,6 +280,13 @@ jobs:
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
           UNIQUE_KIND = CHOICE[len('groupe_unique_'):] if CHOICE.startswith('groupe_unique_') else ''
           BARRIER = UNIQUE_KIND
+          ALTERNE = (CHOICE == 'groupe_alterne')
+          ORDER = [k_.strip() for k_ in os.environ.get('ORDRE_ALTERNE', 'roll,jump,standard').split(',') if k_.strip()]
+          if ALTERNE:
+              FILLER = 'bonus_short'
+              BARRIER = 'alterne'
+              if not ORDER or any(k_ not in ('roll', 'jump', 'standard') for k_ in ORDER):
+                  die('ordre_alterne invalide : %s (valeurs : roll, jump, standard)' % ORDER)
           if UNIQUE_KIND:
               FILLER = 'bonus_short'
           z = zipfile.ZipFile('game.ipa')
@@ -602,6 +616,64 @@ jobs:
                   raise
               except Exception as e_:
                   print('  (m_IsActive non lu : %r)' % (e_,))
+          if ALTERNE:
+              # chaque rangee (instance de blocker_w_coins_group) a 3 sous-groupes tires au hasard par le jeu.
+              # On donne a CHAQUE instance son propre type, dans l'ordre le long de la piste : plus de tirage.
+              def walk(go_r):
+                  for c_ in children_of(go_r):
+                      if c_.path_id in dead:
+                          continue
+                      yield c_
+                      for d_ in walk(c_):
+                          yield d_
+              def world_z(go_r):
+                  z_ = 0.0
+                  cur = go_r
+                  for _ in range(60):
+                      t_ = read_obj(transform_of(cur))
+                      z_ += t_.m_LocalPosition.z
+                      fo = deref(t_.m_Father)
+                      if fo is None:
+                          break
+                      cur = deref(read_obj(fo).m_GameObject)
+                      if cur is None:
+                          break
+                  return z_
+              insts = [g_ for g_ in walk(go_ch_long) if name_of(g_) == 'blocker_w_coins_group']
+              print('blocker_w_coins_group dans le chunk %s : %d instance(s)' % (FILLER, len(insts)))
+              if len(insts) < 2:
+                  n_lines = [0]
+                  def tree(go_r, d=0):
+                      if go_r.path_id in dead or n_lines[0] > 150:
+                          return
+                      n_lines[0] += 1
+                      print('    ' * d + '- ' + name_of(go_r))
+                      if d < 6:
+                          for c_ in children_of(go_r):
+                              tree(c_, d + 1)
+                  tree(go_ch_long)
+                  n_glob = len([1 for p_, o_ in objs.items() if o_.type.name == 'GameObject' and o_.peek_name() == 'blocker_w_coins_group'])
+                  die('alterne impossible : %d instance(s) dans le chunk (%d dans tout le fichier). Envoie-moi l\'arbre ci-dessus.' % (len(insts), n_glob))
+              order = sorted([(round(world_z(g_), 1), g_.path_id, g_) for g_ in insts], key=lambda t_: (t_[0], t_[1]))
+              for i_, (z_, pid_, g_) in enumerate(order):
+                  kind_ = ORDER[i_ % len(ORDER)]
+                  kids_ = children_of(g_)
+                  keep_ = [k_ for k_ in kids_ if any(name_of(c_) == 'blocker_%s_group_place' % kind_ for c_ in children_of(k_))]
+                  if len(keep_) != 1:
+                      die('rangee %d : %d sous-groupe(s) avec blocker_%s_group_place (1 attendu)' % (i_ + 1, len(keep_), kind_))
+                  for k_ in kids_:
+                      if k_.path_id != keep_[0].path_id:
+                          remove(g_, k_, 'rangee %d > %s' % (i_ + 1, name_of(k_)))
+                  try:
+                      tt_k = keep_[0].read_typetree()
+                      if not tt_k.get('m_IsActive', 1):
+                          tt_k['m_IsActive'] = 1
+                          keep_[0].save_typetree(tt_k)
+                  except SystemExit:
+                      raise
+                  except Exception as e_:
+                      print('  (m_IsActive non lu : %r)' % (e_,))
+                  print('  rangee %d (z=%s) : %s' % (i_ + 1, z_, kind_))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
