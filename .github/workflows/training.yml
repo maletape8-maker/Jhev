@@ -29,6 +29,7 @@ on:
           - multiple_seulement
           - combined_seulement
           - rangees_dans_l_ordre
+          - rangee_closed_open_big
           - rangee_barriere_alternee
           - rangee_barriere_roll
           - rangee_barriere_jump
@@ -197,7 +198,7 @@ jobs:
               if not (g(44) == 1 and g(64) == 0 and g(68) == 5 and g(132) == 0):
                   raise ValueError('DefaultRoute : structure inattendue')
               old_dist = g(136)
-              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(0) + b[140:]
+              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(ROUTE_DIST) + b[140:]
               return new, old_dist, [struct.unpack_from('<iq', b, 72 + 12 * k) for k in range(5)]
           # ---------- RouteSection ----------
           def patch_section(b):
@@ -262,6 +263,7 @@ jobs:
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
               'rangees_dans_l_ordre': ['bonus_long'],
+              'rangee_closed_open_big': ['bonus_short'],
               'rangee_barriere_alternee': ['bonus_short'],
               'rangee_barriere_roll': ['bonus_short'],
               'rangee_barriere_jump': ['bonus_short'],
@@ -282,12 +284,20 @@ jobs:
           if CHOICE == 'rangees_dans_l_ordre':
               BARRIER = 'rangees'
               FILLER = 'bonus_long'
+          elif CHOICE == 'rangee_closed_open_big':
+              # ligne de 3 pieces, closed, ligne, open, ligne, 3 grandes barrieres (sans hasard)
+              BARRIER = 'ordre'
+              FILLER = 'bonus_short'
           elif CHOICE.startswith('rangee_barriere_'):
               BARRIER = CHOICE[len('rangee_barriere_'):]
               FILLER = 'bonus_short'
           else:
               BARRIER = ''
           BAR_JOBS = []
+          # ORDRE (rangee_closed_open_big) : closed = standard, open = roll, grande barriere = jump
+          ORDER2 = ['standard', 'roll', 'jump']
+          ROUTE_DIST = 240 if BARRIER == 'ordre' else 0
+          KEEP_DETACHED = (BARRIER == 'ordre')
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -466,9 +476,18 @@ jobs:
               for c in children_of(go_reader):
                   collect(c)
           pending = {}
+          def detach_father(child):
+              # retires = detaches (m_Father = 0), pas supprimes, pour le mode ordre
+              if not KEEP_DETACHED:
+                  return
+              tf_d = transform_of(child)
+              tt_d = tf_d.read_typetree()
+              tt_d['m_Father'] = {'m_FileID': 0, 'm_PathID': 0}
+              tf_d.save_typetree(tt_d)
           def remove(parent, child, label):
               print('  suppression :', label, '(pathID %d)' % child.path_id)
               collect(child)
+              detach_father(child)
               ptr = transform_of(parent)
               ent = pending.setdefault(ptr.path_id, [ptr, set()])
               ent[1].add(transform_of(child).path_id)
@@ -554,6 +573,7 @@ jobs:
           def remove_ex(parent, child, excl, label):
               print('  suppression :', label, '(pathID %d)' % child.path_id)
               collect_ex(child, excl)
+              detach_father(child)
               ptr = transform_of(parent)
               ent = pending.setdefault(ptr.path_id, [ptr, set()])
               ent[1].add(transform_of(child).path_id)
@@ -698,8 +718,26 @@ jobs:
               ps_ = zx_sorted([c_ for c_ in children_of(n2_) if name_of(c_) == 'blocker_w_coins_group_place'])
               if not ps_:
                   die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
+              if BARRIER == 'ordre':
+                  ls_ = zx_sorted([c_ for c_ in children_of(n2_) if name_of(c_) == 'Coins (Line)'])
+                  if len(ps_) != 3 or len(ls_) != 3:
+                      die('bonus_short > ground > 2 : %d barrieres / %d lignes de pieces (3 / 3 attendus)' % (len(ps_), len(ls_)))
+                  zs_ = [pos3(c_)['z'] for c_ in ls_ + ps_]
+                  print('  z avant : lignes', [round(pos3(c_)['z'], 1) for c_ in ls_], 'barrieres', [round(pos3(c_)['z'], 1) for c_ in ps_])
+                  okord_ = all(pos3(ls_[i_])['z'] < pos3(ps_[i_])['z'] for i_ in range(3)) and all(pos3(ps_[i_])['z'] < pos3(ls_[i_ + 1])['z'] for i_ in range(2))
+                  if okord_:
+                      print('  ordre deja bon : ligne, barriere, ligne, barriere, ligne, barriere')
+                  else:
+                      zz_ = sorted(zs_)
+                      for i_ in range(3):
+                          for c_, zv_ in ((ls_[i_], zz_[2 * i_]), (ps_[i_], zz_[2 * i_ + 1])):
+                              pz_ = pos3(c_)
+                              pz_['z'] = zv_
+                              set_pos(c_, pz_)
+                      print('  z apres (ligne, barriere, ligne, barriere, ligne, barriere) :', [round(z_, 1) for z_ in zz_])
+                  print('  ordre des barrieres :', ORDER2)
               for k_, c_ in enumerate(ps_):
-                  kd_ = ['roll', 'standard', 'jump'][k_ % 3] if BARRIER == 'alternee' else BARRIER
+                  kd_ = ORDER2[k_ % 3] if BARRIER == 'ordre' else (['roll', 'standard', 'jump'][k_ % 3] if BARRIER == 'alternee' else BARRIER)
                   BAR_JOBS.append(('2', k_, c_, kd_))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
@@ -898,16 +936,20 @@ jobs:
           old_ids = [g[1] for g in old_groups]
           if mb_special.path_id not in old_ids:
               die('le groupe special est absent de la route par defaut (%s)' % old_ids)
-          print('  route : %d groupes -> special, distance %d -> 0' % (len(old_groups), old_dist))
+          print('  route : %d groupes -> special, distance %d -> %d' % (len(old_groups), old_dist, ROUTE_DIST))
           set_raw(mb_route, new_raw)
           # ---------- 3) suppression des objets et sauvegarde ----------
           protected = {mono_of(g).path_id for g in [go_route, go_special, go_sec_long, go_ch_long] + go_targets}
           if dead & protected:
               die('un objet protege est dans la liste a supprimer')
-          for pid in dead:
-              if pid not in objs:
-                  die('objet %d deja absent' % pid)
-              del objs[pid]
+          if KEEP_DETACHED:
+              print('  %d objets detaches (pas supprimes)' % len(dead))
+          else:
+              for pid in dead:
+                  if pid not in objs:
+                      die('objet %d deja absent' % pid)
+                  del objs[pid]
+          n_gone = 0 if KEEP_DETACHED else len(dead)
           if in_bundle:
               try:
                   data = bundle.save(packer='original')
@@ -928,8 +970,8 @@ jobs:
           af2 = pick_resources(env2)
           if af2 is None:
               die('controle : resources.assets introuvable dans le fichier regenere')
-          if len(af2.objects) != n_before - len(dead):
-              die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - len(dead)))
+          if len(af2.objects) != n_before - n_gone:
+              die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - n_gone))
           print('controle : relecture OK, %d objets' % len(af2.objects))
           objs = af2.objects
           def show(go_reader, d=0, maxd=4):
