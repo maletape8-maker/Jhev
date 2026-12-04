@@ -23,6 +23,7 @@ on:
           - "Pièce colle (French Pattern)"
           - "Only Tunnel"
           - "Row with Obstacle (High Distance)"
+          - "Difficult Impass"
           - "Full Route"
           - "Only 3 Rows"
           - "Only Pogo"
@@ -39,6 +40,10 @@ on:
         default: false
       longueur:
         description: "Longueur de la section en unites (auto = 1260 pour Blindado, 1500 pour Pièce colle, 600 pour Only Pogo, 360 pour Line Coin Infinite (multiple de 30, max 840), sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        required: false
+        default: "auto"
+      distance_repos:
+        description: "Distance de repos avant que la meme rangee revienne (minDistanceBetweenSectionRepeats). auto = 240 pour Row with Obstacle (High Distance) et Difficult Impass, 0 pour les autres. Plus grand = plus de repos"
         required: false
         default: "auto"
       intercalaire_chunk:
@@ -109,6 +114,7 @@ jobs:
           CHUNK_LIBRE: ${{ inputs.chunk_libre }}
           GROUND_VARIANTS: ${{ inputs.variantes_sol }}
           FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
+          REST_DISTANCE: ${{ inputs.distance_repos }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -263,6 +269,7 @@ jobs:
               'Only 3 Rows': 'only_3_rows',
               'Only Pogo': 'only_pogo',
               'Line Coin Infinite': 'line_coin',
+              'Difficult Impass': 'difficult_impass',
           }.items()}
           CHOICE_RAW = os.environ.get('CHUNK_CHOICE', 'Blindado')
           CHOICE = ALIASES.get(norm(CHOICE_RAW), CHOICE_RAW)
@@ -281,6 +288,7 @@ jobs:
               'only_3_rows': ['bonus_long'],
               'only_pogo': ['pogo'],
               'line_coin': ['pogo'],
+              'difficult_impass': ['bonus_short'],
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
@@ -303,11 +311,12 @@ jobs:
           if UNIQUE_KIND or ALTERNE:
               FILLER = 'bonus_short'
           HIGHDIST = (CHOICE == 'high_distance')
+          DIFFIMP = (CHOICE == 'difficult_impass')
           FULLROUTE = (CHOICE == 'full_route')
           THREEROWS = (CHOICE == 'only_3_rows')
           LINECOIN = (CHOICE == 'line_coin')
           POGO = (CHOICE == 'only_pogo') or LINECOIN
-          IMG = HIGHDIST or FULLROUTE or THREEROWS or POGO
+          IMG = HIGHDIST or FULLROUTE or THREEROWS or POGO or DIFFIMP
           POGO_LEN = 0
           if POGO:
               pl_env = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
@@ -315,7 +324,7 @@ jobs:
                   POGO_LEN = (360 if LINECOIN else 600) if pl_env in ('', 'auto') else int(pl_env)
               except ValueError:
                   die('longueur doit etre un nombre ou auto')
-          if HIGHDIST or FULLROUTE:
+          if HIGHDIST or FULLROUTE or DIFFIMP:
               FILLER = 'bonus_short'
           if THREEROWS:
               FILLER = 'bonus_long'
@@ -499,9 +508,9 @@ jobs:
               for c in children_of(go_reader):
                   collect(c, tgt)
           pending = {}
-          def remove(parent, child, label):
+          def remove(parent, child, label, force_delete=False):
               print('  suppression :', label, '(pathID %d)' % child.path_id)
-              collect(child, gone if DETACH else dead)
+              collect(child, gone if (DETACH and not force_delete) else dead)
               ptr = transform_of(parent)
               ent = pending.setdefault(ptr.path_id, [ptr, set()])
               ent[1].add(transform_of(child).path_id)
@@ -592,7 +601,7 @@ jobs:
               print('  %s : %d "ground" traites' % (label, n))
           print('chunk', FILLER)
           gmode = 'only_random'
-          if HIGHDIST or FULLROUTE:
+          if HIGHDIST or FULLROUTE or DIFFIMP:
               gmode = 'keep_others'
           if THREEROWS:
               gmode = 'del_start'
@@ -687,6 +696,25 @@ jobs:
                   raise
               except Exception as e_:
                   print('  (m_IsActive non lu : %r)' % (e_,))
+          if DIFFIMP:
+              # Difficult Impass : dans blocker_w_coins_group (roll / jump / standard tires au hasard),
+              # on retire les pieces en arc (Coins (Jump Curve)) et toute piece en hauteur : tout reste a plat
+              src_g = find_go(0, 'blocker_w_coins_group')
+              n_arcs = [0]
+              def strip_arcs(go, depth):
+                  for c_ in children_of(go):
+                      nm_ = name_of(c_)
+                      low_ = nm_.lower()
+                      y_ = read_obj(transform_of(c_)).m_LocalPosition.y
+                      if 'jump curve' in low_ or ('coin' in low_ and y_ > 5):
+                          remove(go, c_, 'blocker_w_coins_group > %s (y=%.1f)' % (nm_, y_), True)
+                          n_arcs[0] += 1
+                      elif depth < 10:
+                          strip_arcs(c_, depth + 1)
+              strip_arcs(src_g, 0)
+              print('  blocker_w_coins_group : %d groupe(s) de pieces en arc / en hauteur retires' % n_arcs[0])
+              if n_arcs[0] == 0:
+                  print('  ATTENTION : aucune piece en arc trouvee dans blocker_w_coins_group')
           if LINECOIN:
               # ligne de pieces au milieu : on deplace des "Coin (Single)" (x=0, y=0, a plat) du chunk 2_tracks_mid_var_1
               # dans le chunk pogostick_start (section de 1 seul chunk) et on retire le pickup pogo
@@ -992,7 +1020,14 @@ jobs:
           route_groups = [(0, mb_special.path_id)]
           if FULLROUTE:
               route_groups = [(0, mb_expert.path_id)] + route_groups
-          NEW_DIST = 240 if HIGHDIST else 0
+          rd_ = os.environ.get('REST_DISTANCE', 'auto').strip().lower()
+          if rd_ in ('', 'auto'):
+              NEW_DIST = 240 if (HIGHDIST or DIFFIMP) else 0
+          else:
+              try:
+                  NEW_DIST = int(rd_)
+              except ValueError:
+                  die('distance_repos doit etre un nombre ou auto')
           new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), route_groups, NEW_DIST)
           old_ids = [g[1] for g in old_groups]
           if FULLROUTE and mb_expert.path_id not in old_ids:
