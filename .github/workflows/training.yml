@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + barrieres roll/jump/standard + menu Debug)
+name: Mods IPA (patterns en boucle + barrieres roll/standard/jump + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +28,7 @@ on:
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
+          - rangee_barriere_alternee
           - rangee_barriere_roll
           - rangee_barriere_jump
           - rangee_barriere_standard
@@ -258,6 +259,7 @@ jobs:
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
+              'rangee_barriere_alternee': ['bonus_short'],
               'rangee_barriere_roll': ['bonus_short'],
               'rangee_barriere_jump': ['bonus_short'],
               'rangee_barriere_standard': ['bonus_short'],
@@ -588,7 +590,7 @@ jobs:
           ids = set(objs.keys())
 
           if BARRIER:
-              print('rangee de barrieres : bonus_short > ground > 2 : blocker_w_coins -> blocker_%s' % BARRIER)
+              print('rangee de barrieres (%s) : bonus_short > ground > 2 : blocker_w_coins_group -> sous-groupe barriere+pieces' % BARRIER)
               def ptr_info(pid_):
                   o_ = objs.get(pid_)
                   if o_ is None:
@@ -605,23 +607,28 @@ jobs:
                       pass
                   return info_
               src_g = find_go(0, 'blocker_w_coins_group')
-              dst_g = find_go(0, 'blocker_%s_group' % BARRIER)
-              print('  groupe source pathID %d (blocker_w_coins_group), groupe cible pathID %d (blocker_%s_group)' % (src_g.path_id, dst_g.path_id, BARRIER))
-              pmap = {src_g.path_id: dst_g.path_id}
-              dst_comps = comp_list(read_obj(dst_g))
-              for tn_, o_ in comp_list(read_obj(src_g)):
-                  if tn_ in ('Transform', 'RectTransform'):
-                      m_ = [d_ for dn_, d_ in dst_comps if dn_ == tn_]
-                      if len(m_) == 1:
-                          pmap[o_.path_id] = m_[0].path_id
-                  elif tn_ == 'MonoBehaviour':
-                      sc_ = struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16)
-                      m_ = [d_ for dn_, d_ in dst_comps if dn_ == 'MonoBehaviour' and struct.unpack_from('<iq', bytes(d_.get_raw_data()), 16) == sc_]
-                      if len(m_) == 1:
-                          pmap[o_.path_id] = m_[0].path_id
-                      else:
-                          print('  (MonoBehaviour %d du groupe source : %d equivalent(s) dans le groupe cible)' % (o_.path_id, len(m_)))
-              print('  correspondances source -> cible :', pmap)
+              def make_pmap(kind):
+                  # blocker_w_coins_group = sous-groupes "1" / "2" / "3" : chacun = une barriere + SES pieces
+                  kids = [k_ for k_ in children_of(src_g) if any(name_of(c_) == 'blocker_%s_group_place' % kind for c_ in children_of(k_))]
+                  if len(kids) != 1:
+                      die('blocker_w_coins_group : %d sous-groupe(s) avec blocker_%s_group_place (1 attendu)' % (len(kids), kind))
+                  kid = kids[0]
+                  print('  %s -> sous-groupe "%s" (pathID %d) de blocker_w_coins_group (barriere + pieces)' % (kind, name_of(kid), kid.path_id))
+                  try:
+                      tt_k = kid.read_typetree()
+                      if not tt_k.get('m_IsActive', 1):
+                          tt_k['m_IsActive'] = 1
+                          kid.save_typetree(tt_k)
+                          print('    (le sous-groupe etait inactif : active)')
+                  except SystemExit:
+                      raise
+                  except Exception as e_:
+                      print('    (m_IsActive non lu : %r)' % (e_,))
+                  pm = {src_g.path_id: kid.path_id, transform_of(src_g).path_id: transform_of(kid).path_id}
+                  print('  correspondances %s :' % kind, pm)
+                  return pm
+              CYCLE = ['roll', 'standard', 'jump'] if BARRIER == 'alternee' else [BARRIER]
+              PM = {k_: make_pmap(k_) for k_ in CYCLE}
               rnd_b = one(go_ch_long, 'random', 'bonus_short')
               gr_b = one(rnd_b, 'ground_run', 'bonus_short > random')
               places = []
@@ -634,8 +641,11 @@ jobs:
                           places.append(c_)
               if not places:
                   die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
-              print('  %d blocker_w_coins_group_place a remplacer' % len(places))
+              places.sort(key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
+              print('  %d blocker_w_coins_group_place a remplacer (tries par z puis x)' % len(places))
               for k_, pl_ in enumerate(places):
+                  kind = CYCLE[k_ % len(CYCLE)]
+                  pmap = PM[kind]
                   n_rep = 0
                   for tn_, mo_ in comp_list(read_obj(pl_)):
                       if tn_ != 'MonoBehaviour':
@@ -658,7 +668,7 @@ jobs:
                           set_raw(mo_, bytes(raw_p))
                   if n_rep == 0:
                       die('blocker_w_coins_group_place #%d : aucun pointeur vers blocker_w_coins_group trouve (voir la liste des pointeurs ci-dessus)' % k_)
-                  print('  barriere %d (pathID %d) : %d pointeur(s) change(s) -> blocker_%s_group' % (k_, pl_.path_id, n_rep, BARRIER))
+                  print('  barriere %d (pathID %d, x/z=%s) -> sous-groupe %s avec pieces (%d pointeur(s))' % (k_, pl_.path_id, pos_xz(pl_), kind, n_rep))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
