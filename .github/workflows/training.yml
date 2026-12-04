@@ -489,7 +489,7 @@ jobs:
               IMP_TXT = ['Closed', 'Open', '3 Barri\u00e8res']
               THEME_TXT = ['On', 'Miami (Restart required)', 'San Francisco (Restart required)', 'Barcelona (Restart required)',
                            'Paris (Restart required)', 'Off']
-              WORD_TXT = ['OLDSIX', 'DAARKOWZ', 'SGBAA', 'KSJS', 'HGZNX', 'RANDOMKZN']
+              WORD_TXT = ['OLDSIX', 'DAARKOWZ', 'SGBAA', 'KSJS', 'HGZNX', 'RANDOMKZN', 'NOTEBOOK', 'MYSTERY']
               ONLY_IMP = 9                                  # numero de l'etat 'Only Impossible' dans TRAIN_TXT
               STRIDE = 40
               assert max(len(t) for t in TRAIN_TXT) <= 19 and max(len(t) for t in IMP_TXT) <= 11
