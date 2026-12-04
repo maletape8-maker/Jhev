@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + barrieres roll/standard/jump + menu Debug)
+name: Mods IPA (patterns en boucle + rangees de barrieres standard/jump/roll + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +28,7 @@ on:
           - moving_et_multiple
           - multiple_seulement
           - combined_seulement
+          - rangees_standard_jump_roll
           - rangee_barriere_alternee
           - rangee_barriere_roll
           - rangee_barriere_jump
@@ -259,6 +260,7 @@ jobs:
               'multiple_seulement': ['multiple'],
               'combined_seulement': ['combined'],
               'moving_et_multiple': ['multiple', 'moving'],
+              'rangees_standard_jump_roll': ['bonus_short'],
               'rangee_barriere_alternee': ['bonus_short'],
               'rangee_barriere_roll': ['bonus_short'],
               'rangee_barriere_jump': ['bonus_short'],
@@ -273,7 +275,12 @@ jobs:
               die('chunk_choice inconnu : %s' % CHOICE)
           TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
-          BARRIER = CHOICE[len('rangee_barriere_'):] if CHOICE.startswith('rangee_barriere_') else ''
+          if CHOICE == 'rangees_standard_jump_roll':
+              BARRIER = 'rangees'
+          elif CHOICE.startswith('rangee_barriere_'):
+              BARRIER = CHOICE[len('rangee_barriere_'):]
+          else:
+              BARRIER = ''
           if BARRIER:
               FILLER = 'bonus_short'
           z = zipfile.ZipFile('game.ipa')
@@ -509,7 +516,7 @@ jobs:
                   die('%s : %d element(s) gardes (%d attendus)' % (label, kept, expected))
           GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
           if GVS in ('', 'auto'):
-              GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
+              GVS = ('1,2,3' if BARRIER == 'rangees' else '2') if FILLER == 'bonus_short' else '1,3,4'
           GV = [v_.strip() for v_ in GVS.split(',') if v_.strip()]
           if not GV:
               die('variantes_sol vide')
@@ -590,7 +597,7 @@ jobs:
           ids = set(objs.keys())
 
           if BARRIER:
-              print('rangee de barrieres (%s) : bonus_short > ground > 2 : blocker_w_coins_group -> sous-groupe barriere+pieces' % BARRIER)
+              print('barrieres (%s) : bonus_short, blocker_w_coins_group_place -> sous-groupe barriere+pieces' % BARRIER)
               def ptr_info(pid_):
                   o_ = objs.get(pid_)
                   if o_ is None:
@@ -627,24 +634,40 @@ jobs:
                   pm = {src_g.path_id: kid.path_id, transform_of(src_g).path_id: transform_of(kid).path_id}
                   print('  correspondances %s :' % kind, pm)
                   return pm
-              CYCLE = ['roll', 'standard', 'jump'] if BARRIER == 'alternee' else [BARRIER]
-              PM = {k_: make_pmap(k_) for k_ in CYCLE}
+              # rangees_standard_jump_roll : une variante "ground" = une rangee = UN seul type de barriere
+              ROWKIND = {'1': 'standard', '2': 'jump', '3': 'roll'}
+              if BARRIER == 'rangees':
+                  KINDS = [ROWKIND[v_] for v_ in GV if v_ in ROWKIND]
+                  if len(KINDS) != len(GV):
+                      die('variantes_sol doit etre 1,2,3 (ou auto) pour rangees_standard_jump_roll, pas : %s' % GV)
+              elif BARRIER == 'alternee':
+                  KINDS = ['roll', 'standard', 'jump']
+              else:
+                  KINDS = [BARRIER]
+              PM = {k_: make_pmap(k_) for k_ in sorted(set(KINDS))}
               rnd_b = one(go_ch_long, 'random', 'bonus_short')
               gr_b = one(rnd_b, 'ground_run', 'bonus_short > random')
-              places = []
+              jobs = []
               for g_ in children_of(gr_b):
                   if name_of(g_) != 'ground':
                       continue
-                  n2_ = one(g_, '2', 'bonus_short > ground')
-                  for c_ in children_of(n2_):
-                      if name_of(c_) == 'blocker_w_coins_group_place':
-                          places.append(c_)
-              if not places:
-                  die('bonus_short > ground > 2 : aucun blocker_w_coins_group_place')
-              places.sort(key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
-              print('  %d blocker_w_coins_group_place a remplacer (tries par z puis x)' % len(places))
-              for k_, pl_ in enumerate(places):
-                  kind = CYCLE[k_ % len(CYCLE)]
+                  for v_ in GV:
+                      nv_ = one(g_, v_, 'bonus_short > ground')
+                      ps_ = [c_ for c_ in children_of(nv_) if name_of(c_) == 'blocker_w_coins_group_place']
+                      if not ps_:
+                          die('bonus_short > ground > %s : aucun blocker_w_coins_group_place' % v_)
+                      ps_.sort(key=lambda c_: (pos_xz(c_)[1], pos_xz(c_)[0]))
+                      for k_, c_ in enumerate(ps_):
+                          if BARRIER == 'rangees':
+                              kind_ = ROWKIND[v_]
+                          elif BARRIER == 'alternee':
+                              kind_ = KINDS[k_ % 3]
+                          else:
+                              kind_ = BARRIER
+                          jobs.append((v_, k_, c_, kind_))
+              print('  %d barriere(s) a remplacer' % len(jobs))
+              first = True
+              for v_, k_, pl_, kind in jobs:
                   pmap = PM[kind]
                   n_rep = 0
                   for tn_, mo_ in comp_list(read_obj(pl_)):
@@ -652,7 +675,7 @@ jobs:
                           continue
                       raw_p = bytearray(mo_.get_raw_data())
                       _, _, _, p0 = parse_header(raw_p)
-                      if k_ == 0:
+                      if first:
                           for q_ in range(p0, len(raw_p) - 11, 4):
                               f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
                               if f_ == 0 and pid_ in objs:
@@ -666,9 +689,10 @@ jobs:
                               changed = True
                       if changed:
                           set_raw(mo_, bytes(raw_p))
+                  first = False
                   if n_rep == 0:
-                      die('blocker_w_coins_group_place #%d : aucun pointeur vers blocker_w_coins_group trouve (voir la liste des pointeurs ci-dessus)' % k_)
-                  print('  barriere %d (pathID %d, x/z=%s) -> sous-groupe %s avec pieces (%d pointeur(s))' % (k_, pl_.path_id, pos_xz(pl_), kind, n_rep))
+                      die('blocker_w_coins_group_place (rangee %s, #%d) : aucun pointeur vers blocker_w_coins_group trouve (voir la liste des pointeurs ci-dessus)' % (v_, k_))
+                  print('  rangee/variante %s, barriere %d (pathID %d, x/z=%s) -> %s avec pieces' % (v_, k_, pl_.path_id, pos_xz(pl_), kind))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
