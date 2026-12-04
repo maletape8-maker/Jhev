@@ -18,21 +18,19 @@ on:
         description: "Quel pattern mettre en boucle (pour tester un par un)"
         type: choice
         options:
-          - epic_seulement
-          - barriere_trains
-          - ramp2_puis_obstacles
+          - "Blindado"
+          - "Racha Cuca"
+          - "Pièce colle (French Pattern)"
+          - "Only Tunnel"
+          - "Row with Obstacle (High Distance)"
+          - "Full Route"
+          - "Only 3 Rows"
           - ramp2_seulement
-          - track1_seulement
-          - ramp2_et_track1
-          - moving_seulement
-          - moving_et_multiple
-          - multiple_seulement
-          - combined_seulement
           - groupe_unique_roll
           - groupe_unique_jump
           - groupe_unique_standard
           - alterne_couloirs
-        default: epic_seulement
+        default: "Blindado"
       intercalaire:
         type: boolean
         description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
@@ -188,7 +186,7 @@ jobs:
                   out += [w_string(nm), w_i32(wt), w_pptr(pp)]
               return b''.join(out)
           # ---------- DefaultRoute ----------
-          def patch_default_route(b, group_pptrs):
+          def patch_default_route(b, group_pptrs, new_dist=0):
               b = bytes(b)
               if len(b) != 228:
                   raise ValueError('DefaultRoute : taille %d (attendu 228)' % len(b))
@@ -196,7 +194,7 @@ jobs:
               if not (g(44) == 1 and g(64) == 0 and g(68) == 5 and g(132) == 0):
                   raise ValueError('DefaultRoute : structure inattendue')
               old_dist = g(136)
-              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(0) + b[140:]
+              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(new_dist) + b[140:]
               return new, old_dist, [struct.unpack_from('<iq', b, 72 + 12 * k) for k in range(5)]
           # ---------- RouteSection ----------
           def patch_section(b):
@@ -206,6 +204,15 @@ jobs:
               old = struct.unpack_from('<i', b, 32)[0]
               struct.pack_into('<i', b, 32, 50)
               return bytes(b), old
+          def set_zmin(b):
+              b = bytearray(b)
+              if len(b) < 48:
+                  raise ValueError('section : taille %d trop petite' % len(b))
+              old_z = struct.unpack_from('<i', b, 32)[0]
+              if old_z < 0 or old_z > 1000000:
+                  raise ValueError('section : zMinimum inattendu (%d)' % old_z)
+              struct.pack_into('<i', b, 32, 50)
+              return bytes(b), old_z
           def open_section(b):
               # section cible : _zMinimum = 50 (offset 32) et _zMaximumActive = false (octet 36)
               b = bytearray(b)
@@ -234,16 +241,26 @@ jobs:
           def die(msg):
               sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
           ALL_T = {
-              'multiple': (6181, 'route_section_default_train_tops_moving_multiple'),
-              'moving': (6179, 'route_section_default_train_tops_moving'),
-              'combined': (0, 'route_section_default_train_tops_moving_combined'),
               'epic': (0, 'CHUNK?routeChunk_default_epic'),
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
               'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
               'bonus_short': (6426, 'routeSection_default_bonus_short'),
+              'bonus_long': (5537, 'routeSection_default_bonus_long'),
           }
-          CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
+          def norm(t_):
+              return re.sub(r'[^a-z0-9]', '', t_.lower())
+          ALIASES = {norm(k_): v_ for k_, v_ in {
+              'Blindado': 'epic_seulement',
+              'Racha Cuca': 'ramp2_puis_obstacles',
+              'Pièce colle (French Pattern)': 'barriere_trains',
+              'Only Tunnel': 'track1_seulement',
+              'Row with Obstacle (High Distance)': 'high_distance',
+              'Full Route': 'full_route',
+              'Only 3 Rows': 'only_3_rows',
+          }.items()}
+          CHOICE_RAW = os.environ.get('CHUNK_CHOICE', 'Blindado')
+          CHOICE = ALIASES.get(norm(CHOICE_RAW), CHOICE_RAW)
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
           FILLER_IDS = {'bonus_short': (6426, 7854), 'bonus_long': (5537, 6206)}
           if FILLER not in FILLER_IDS:
@@ -254,11 +271,9 @@ jobs:
               'barriere_trains': ['bsb'],
               'ramp2_seulement': ['ramp2'],
               'track1_seulement': ['track1'],
-              'ramp2_et_track1': ['ramp2', 'track1'],
-              'moving_seulement': ['moving'],
-              'multiple_seulement': ['multiple'],
-              'combined_seulement': ['combined'],
-              'moving_et_multiple': ['multiple', 'moving'],
+              'high_distance': ['bonus_short'],
+              'full_route': ['bonus_short', 'bonus_long'],
+              'only_3_rows': ['bonus_long'],
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
@@ -280,6 +295,14 @@ jobs:
               BARRIER = 'alterne'
           if UNIQUE_KIND or ALTERNE:
               FILLER = 'bonus_short'
+          HIGHDIST = (CHOICE == 'high_distance')
+          FULLROUTE = (CHOICE == 'full_route')
+          THREEROWS = (CHOICE == 'only_3_rows')
+          IMG = HIGHDIST or FULLROUTE or THREEROWS
+          if HIGHDIST or FULLROUTE:
+              FILLER = 'bonus_short'
+          if THREEROWS:
+              FILLER = 'bonus_long'
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -451,16 +474,18 @@ jobs:
           target_items = [found_items[nm_.encode()][1] for _, nm_ in TARGETS]
           # ---------- 1) arbre du chunk bonus_long : suppression des enfants ----------
           dead = set()
-          def collect(go_reader):
-              dead.add(go_reader.path_id)
+          gone = set()
+          DETACH = HIGHDIST
+          def collect(go_reader, tgt):
+              tgt.add(go_reader.path_id)
               for tname, o in comp_list(read_obj(go_reader)):
-                  dead.add(o.path_id)
+                  tgt.add(o.path_id)
               for c in children_of(go_reader):
-                  collect(c)
+                  collect(c, tgt)
           pending = {}
           def remove(parent, child, label):
               print('  suppression :', label, '(pathID %d)' % child.path_id)
-              collect(child)
+              collect(child, gone if DETACH else dead)
               ptr = transform_of(parent)
               ent = pending.setdefault(ptr.path_id, [ptr, set()])
               ent[1].add(transform_of(child).path_id)
@@ -488,6 +513,11 @@ jobs:
               if len(c) != 1:
                   die('%s : "%s" trouve %d fois (1 attendu)' % (label, name, len(c)))
               return c[0]
+          def one_ci(go, name, label):
+              c = [k for k in children_of(go) if name_of(k).lower() == name.lower()]
+              if len(c) != 1:
+                  die('%s : "%s" trouve %d fois (1 attendu) ; enfants : %s' % (label, name, len(c), [name_of(k) for k in children_of(go)]))
+              return c[0]
           def keep_only(go, names, label):
               kept = []
               for c in children_of(go):
@@ -514,13 +544,22 @@ jobs:
           GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
           if GVS in ('', 'auto'):
               GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
+          if IMG:
+              GVS = '2'
           GV = [v_.strip() for v_ in GVS.split(',') if v_.strip()]
           if not GV:
               die('variantes_sol vide')
           print('variantes du sol gardees :', GV)
-          def ground_chunk(go, label):
-              # chunk : que random > ground_run > ground > 2
-              keep_only(go, {'random'}, label)
+          def ground_chunk(go, label, mode='only_random'):
+              # chunk : random > ground_run > ground > 2
+              # only_random : on ne garde que random ; keep_others : les autres enfants du chunk restent ;
+              # del_start : seul random_start est retire
+              if mode == 'only_random':
+                  keep_only(go, {'random'}, label)
+              elif mode == 'del_start':
+                  for c_ in children_of(go):
+                      if name_of(c_) == 'random_start':
+                          remove(go, c_, '%s > random_start' % label)
               rnd = one(go, 'random', label)
               keep_only(rnd, {'ground_run'}, label + ' > random')
               gr = one(rnd, 'ground_run', label + ' > random')
@@ -536,7 +575,12 @@ jobs:
                   die(label + ' : aucun "ground"')
               print('  %s : %d "ground" traites' % (label, n))
           print('chunk', FILLER)
-          ground_chunk(go_ch_long, FILLER)
+          gmode = 'only_random'
+          if HIGHDIST or FULLROUTE:
+              gmode = 'keep_others'
+          if THREEROWS:
+              gmode = 'del_start'
+          ground_chunk(go_ch_long, FILLER, gmode)
           pruned_chunks = []
           if 'epic' in SEL[CHOICE]:
               print('chunk epic : on ne garde que roofRun (plus de groundRun)')
@@ -545,7 +589,7 @@ jobs:
               keep_only(rnd_e, {'roofRun'}, 'epic > Randomizer')
               one(rnd_e, 'roofRun', 'epic > Randomizer')
               pruned_chunks.append(go_ch_epic)
-          if 'track1' in SEL[CHOICE]:
+          if 'track1' in SEL[CHOICE] or FULLROUTE:
               print('chunk short_1_track : pieces en 3 lignes seulement')
               go_ch_t1 = find_go(0, 'routeChunk_default_short_1_track')
               node1 = one(go_ch_t1, '1', 'short_1_track')
@@ -553,6 +597,25 @@ jobs:
               keep_only(rc, {'3'}, 'short_1_track > random_coins')
               one(rc, '3', 'short_1_track > random_coins')
               pruned_chunks.append(go_ch_t1)
+          if FULLROUTE:
+              print('chunk bonus_long : random > ground_run > ground > 2')
+              go_ch_bl = find_go(FILLER_IDS['bonus_long'][1], 'routeChunk_default_bonus_long')
+              ground_chunk(go_ch_bl, 'bonus_long', 'only_random')
+              pruned_chunks.append(go_ch_bl)
+              print('chunk combined : side > trains_side > randomizer : seulement le 3e groupe')
+              go_ch_cb = find_go(0, 'routeChunk_default_short_train_tops_moving_combined')
+              side_c = one_ci(go_ch_cb, 'side', 'combined')
+              keep_only(side_c, {'trains_side'}, 'combined > side')
+              ts_c = one_ci(side_c, 'trains_side', 'combined > side')
+              rz_c = one_ci(ts_c, 'randomizer', 'combined > trains_side')
+              kids_c = children_of(rz_c)
+              print('  groupes du randomizer :', [name_of(k_) for k_ in kids_c])
+              if len(kids_c) < 3:
+                  die('combined > randomizer : %d groupe(s) (3 minimum attendus)' % len(kids_c))
+              for i_, k_ in enumerate(kids_c):
+                  if i_ != 2:
+                      remove(rz_c, k_, 'combined > randomizer > %s' % name_of(k_))
+              pruned_chunks.append(go_ch_cb)
           if 'bsb' in SEL[CHOICE]:
               print('chunk s-b-s-b : ajout d une barriere au milieu, collee aux 2 trains du debut')
               go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_s-b-s-b')
@@ -694,7 +757,7 @@ jobs:
           cands = find_track_list(raw, ids)
           if len(cands) != 1:
               die('bonus_long : liste _trackObjects non retrouvee (%s)' % (cands,))
-          new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
+          new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead and pid not in gone)
           print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
           set_raw(mb, new_raw)
           if 'bsb' in SEL[CHOICE]:
@@ -759,16 +822,17 @@ jobs:
               cands_e = find_track_list(raw_e, ids)
               if len(cands_e) != 1:
                   die('%s : liste _trackObjects non retrouvee (%s)' % (name_of(go_pc), cands_e))
-              new_raw_e, n_old_e, n_new_e = rewrite_track_list(raw_e, cands_e[0], lambda pid: pid not in dead)
+              new_raw_e, n_old_e, n_new_e = rewrite_track_list(raw_e, cands_e[0], lambda pid: pid not in dead and pid not in gone)
               print('  %s _trackObjects : %d -> %d' % (name_of(go_pc), n_old_e, n_new_e))
               set_raw(mb_e, new_raw_e)
           # section bonus_long : _zMinimum = 50
-          mb = mono_of(go_sec_long)
-          new_raw, old_z = patch_section(mb.get_raw_data())
-          print('  section bonus_long _zMinimum : %d -> 50' % old_z)
-          set_raw(mb, new_raw)
+          if not IMG:
+              mb = mono_of(go_sec_long)
+              new_raw, old_z = patch_section(mb.get_raw_data())
+              print('  section bonus_long _zMinimum : %d -> 50' % old_z)
+              set_raw(mb, new_raw)
           # sections cibles : _zMinimum = 50, _zMaximumActive = false
-          for go_t in go_targets:
+          for go_t in ([] if IMG else go_targets):
               mb = mono_of(go_t)
               try:
                   new_raw, old_z, old_active = open_section(mb.get_raw_data())
@@ -791,26 +855,66 @@ jobs:
                       die('longueur de section : %s' % e)
                   print('  section %s longueur : %d -> %d' % (name_of(go_t), old_len, L_new))
               set_raw(mb, new_raw)
+          # ---------- modes selon les images ----------
+          mb_expert = None
+          zmin_list = []
+          if FULLROUTE:
+              go_expert = find_go(0, 'route_section_group_default_expert')
+              mb_expert = mono_of(go_expert)
+              head_x, items_x = parse_group(mb_expert.get_raw_data())
+              print('  groupe expert, sections :', [i_[0] for i_ in items_x])
+              def nrm_b(b_):
+                  return re.sub(r'[^a-z0-9]', '', b_.decode('latin1').lower())
+              keep_x = []
+              for opts_ in (('routesectiondefaultshort1track',),
+                            ('routesectiondefaultshorttraintopsmovingcombined', 'routesectiondefaulttraintopsmovingcombined')):
+                  m_ = [i_ for i_ in items_x if nrm_b(i_[0]) in opts_]
+                  if len(m_) != 1:
+                      die('groupe expert : %d section(s) pour %s (1 attendue) ; presentes : %s' % (len(m_), opts_[0], [i_[0] for i_ in items_x]))
+                  keep_x.append(m_[0])
+              set_raw(mb_expert, build_group(head_x, keep_x))
+              go_sec_bl = find_go(FILLER_IDS['bonus_long'][0], 'routeSection_default_bonus_long')
+              go_sec_t1 = find_go(0, keep_x[0][0].decode('latin1'))
+              zmin_list = [go_sec_long, go_sec_bl, go_sec_t1]
+          elif THREEROWS:
+              zmin_list = [go_sec_long]
+          for g_ in zmin_list:
+              mb_z = mono_of(g_)
+              try:
+                  nr_z, oz_z = set_zmin(mb_z.get_raw_data())
+              except ValueError as e:
+                  die(str(e))
+              print('  section %s _zMinimum : %d -> 50' % (name_of(g_), oz_z))
+              set_raw(mb_z, nr_z)
           # groupe special : seulement [section cible, bonus_long], meme poids
           head_s, items_s = parse_group(special_raw)
           filler = [it for it in items_s if it[0] == ('routeSection_default_' + FILLER).encode()]
           if len(filler) != 1:
               die('groupe special : %s trouve %d fois (%s)' % (FILLER, len(filler), [i[0] for i in items_s]))
           w = filler[0][1] if filler[0][1] > 0 else 1
-          if (CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true') and not BARRIER:
+          if (CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true') and not BARRIER and not IMG:
               new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
           else:
               new_items = [(it_[0], w, it_[2]) for it_ in target_items]
+          if FULLROUTE:
+              new_items = [it_ for it_ in items_s if it_[0] in (b'routeSection_default_bonus_short', b'routeSection_default_bonus_long')]
+              if len(new_items) != 2:
+                  die('groupe special : %d section(s) bonus (2 attendues)' % len(new_items))
           print('  groupe special : %d sections -> %d (cibles + bonus_long, poids %d)' % (len(items_s), len(new_items), w))
           set_raw(mb_special, build_group(head_s, new_items))
           # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
           mb_route = mono_of(go_route)
           route_groups = [(0, mb_special.path_id)]
-          new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), route_groups)
+          if FULLROUTE:
+              route_groups = [(0, mb_expert.path_id)] + route_groups
+          NEW_DIST = 240 if HIGHDIST else 0
+          new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), route_groups, NEW_DIST)
           old_ids = [g[1] for g in old_groups]
+          if FULLROUTE and mb_expert.path_id not in old_ids:
+              die('le groupe expert est absent de la route par defaut (%s)' % old_ids)
           if mb_special.path_id not in old_ids:
               die('le groupe special est absent de la route par defaut (%s)' % old_ids)
-          print('  route : %d groupes -> special, distance %d -> 0' % (len(old_groups), old_dist))
+          print('  route : %d groupes -> %d, distance %d -> %d' % (len(old_groups), len(route_groups), old_dist, NEW_DIST))
           set_raw(mb_route, new_raw)
           # ---------- 3) suppression des objets et sauvegarde ----------
           protected = {mono_of(g).path_id for g in [go_route, go_special, go_sec_long, go_ch_long] + go_targets}
