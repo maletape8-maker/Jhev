@@ -538,14 +538,16 @@ jobs:
               one(rc, '3', 'short_1_track > random_coins')
               pruned_chunks.append(go_ch_t1)
           if 'bsb' in SEL[CHOICE]:
-              print('chunk s-b-s-b : ajout d une barriere simple (jump) au milieu, collee aux 2 trains du debut')
+              print('chunk s-b-s-b : ajout d une barriere au milieu, collee aux 2 trains du debut')
               go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_s-b-s-b')
-              go_tut = find_go(0, 'routeChunk_default_tutorial')
-              obst_t = one(go_tut, 'obstacles', 'tutorial')
-              cand_j = [c_ for c_ in children_of(obst_t) if name_of(c_) == 'blocker_jump_group_place']
-              if not cand_j:
-                  die('tutorial : blocker_jump_group_place introuvable')
+              go_tut = find_go(0, 'routeChunk_default_2_tracks_start')
+              obst_t = go_tut
+              cand_j = [c_ for c_ in children_of(obst_t) if name_of(c_) == 'blocker_group_place']
+              if len(cand_j) != 1:
+                  die('2_tracks_start : blocker_group_place trouve %d fois (1 attendu)' % len(cand_j))
               go_bar = cand_j[0]
+              n_monos_bar = len([1 for tn_, o_ in comp_list(read_obj(go_bar)) if tn_ == 'MonoBehaviour'])
+              print('  barriere source : %d MonoBehaviour' % n_monos_bar)
               tf_bar = transform_of(go_bar)
               tf_obst = transform_of(obst_t)
               tf_ch = transform_of(go_ch_b)
@@ -565,7 +567,7 @@ jobs:
                   raise
               except Exception as e_:
                   die('rattachement de la barriere impossible (%r)' % (e_,))
-              print('  barriere jump (pathID %d) : tutorial -> s-b-s-b, x=0 z=0' % go_bar.path_id)
+              print('  barriere (pathID %d) : 2_tracks_start -> s-b-s-b, x=0 z=0' % go_bar.path_id)
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
