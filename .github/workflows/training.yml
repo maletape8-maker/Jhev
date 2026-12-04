@@ -620,7 +620,22 @@ jobs:
               elif t0 == 'Transform':
                   new_pid = tf_bar.path_id
               elif t0 == 'MonoBehaviour':
-                  new_pid = mono_of(go_bar).path_id
+                  # chaque barriere a plusieurs MonoBehaviour : on prend celui du meme script que ceux deja listes pour les autres barrieres
+                  listed_scripts = set()
+                  for c_ in children_of(go_ch_b):
+                      if c_.path_id == go_bar.path_id or name_of(c_) != 'blocker_group_place':
+                          continue
+                      for tn_, o_ in comp_list(read_obj(c_)):
+                          if tn_ == 'MonoBehaviour' and o_.path_id in pids_c:
+                              listed_scripts.add(struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16))
+                  print('  scripts listes pour les barrieres :', sorted(listed_scripts))
+                  if len(listed_scripts) != 1:
+                      die('s-b-s-b : %d script(s) distinct(s) pour les barrieres deja listees (1 attendu)' % len(listed_scripts))
+                  cands_m = [o_ for tn_, o_ in comp_list(read_obj(go_bar))
+                             if tn_ == 'MonoBehaviour' and struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16) in listed_scripts]
+                  if len(cands_m) != 1:
+                      die('s-b-s-b : %d MonoBehaviour de la nouvelle barriere avec ce script (1 attendu)' % len(cands_m))
+                  new_pid = cands_m[0].path_id
               else:
                   die('s-b-s-b : type inattendu dans _trackObjects : %s' % t0)
               new_c = raw_c[:q0] + w_i32(n0 + 1) + raw_c[q0 + 4:q0 + 4 + 12 * n0] + w_pptr((0, new_pid)) + raw_c[q0 + 4 + 12 * n0:]
