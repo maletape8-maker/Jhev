@@ -616,64 +616,6 @@ jobs:
                   raise
               except Exception as e_:
                   print('  (m_IsActive non lu : %r)' % (e_,))
-          if ALTERNE:
-              # chaque rangee (instance de blocker_w_coins_group) a 3 sous-groupes tires au hasard par le jeu.
-              # On donne a CHAQUE instance son propre type, dans l'ordre le long de la piste : plus de tirage.
-              def walk(go_r):
-                  for c_ in children_of(go_r):
-                      if c_.path_id in dead:
-                          continue
-                      yield c_
-                      for d_ in walk(c_):
-                          yield d_
-              def world_z(go_r):
-                  z_ = 0.0
-                  cur = go_r
-                  for _ in range(60):
-                      t_ = read_obj(transform_of(cur))
-                      z_ += t_.m_LocalPosition.z
-                      fo = deref(t_.m_Father)
-                      if fo is None:
-                          break
-                      cur = deref(read_obj(fo).m_GameObject)
-                      if cur is None:
-                          break
-                  return z_
-              insts = [g_ for g_ in walk(go_ch_long) if name_of(g_) == 'blocker_w_coins_group']
-              print('blocker_w_coins_group dans le chunk %s : %d instance(s)' % (FILLER, len(insts)))
-              if len(insts) < 2:
-                  n_lines = [0]
-                  def tree(go_r, d=0):
-                      if go_r.path_id in dead or n_lines[0] > 150:
-                          return
-                      n_lines[0] += 1
-                      print('    ' * d + '- ' + name_of(go_r))
-                      if d < 6:
-                          for c_ in children_of(go_r):
-                              tree(c_, d + 1)
-                  tree(go_ch_long)
-                  n_glob = len([1 for p_, o_ in objs.items() if o_.type.name == 'GameObject' and o_.peek_name() == 'blocker_w_coins_group'])
-                  die('alterne impossible : %d instance(s) dans le chunk (%d dans tout le fichier). Envoie-moi l\'arbre ci-dessus.' % (len(insts), n_glob))
-              order = sorted([(round(world_z(g_), 1), g_.path_id, g_) for g_ in insts], key=lambda t_: (t_[0], t_[1]))
-              for i_, (z_, pid_, g_) in enumerate(order):
-                  kind_ = ORDER[i_ % len(ORDER)]
-                  kids_ = children_of(g_)
-                  keep_ = [k_ for k_ in kids_ if any(name_of(c_) == 'blocker_%s_group_place' % kind_ for c_ in children_of(k_))]
-                  if len(keep_) != 1:
-                      die('rangee %d : %d sous-groupe(s) avec blocker_%s_group_place (1 attendu)' % (i_ + 1, len(keep_), kind_))
-                  for k_ in kids_:
-                      if k_.path_id != keep_[0].path_id:
-                          remove(g_, k_, 'rangee %d > %s' % (i_ + 1, name_of(k_)))
-                  try:
-                      tt_k = keep_[0].read_typetree()
-                      if not tt_k.get('m_IsActive', 1):
-                          tt_k['m_IsActive'] = 1
-                          keep_[0].save_typetree(tt_k)
-                  except SystemExit:
-                      raise
-                  except Exception as e_:
-                      print('  (m_IsActive non lu : %r)' % (e_,))
-                  print('  rangee %d (z=%s) : %s' % (i_ + 1, z_, kind_))
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -682,6 +624,94 @@ jobs:
                   die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
               reader.set_raw_data(data)
           ids = set(objs.keys())
+          if ALTERNE:
+              # Dans le chunk, 3 "blocker_w_coins_group_place" sont des emplacements : le jeu y fait apparaitre le prefab
+              # blocker_w_coins_group (1 seul, partage) qui tire un de ses 3 sous-groupes au hasard.
+              # Ici on re-pointe chaque emplacement directement vers SON sous-groupe (roll / jump / standard), dans l'ordre.
+              def walk(go_r):
+                  for c_ in children_of(go_r):
+                      if c_.path_id in dead:
+                          continue
+                      yield c_
+                      for d_ in walk(c_):
+                          yield d_
+              def world_xz(go_r):
+                  x_ = z_ = 0.0
+                  cur = go_r
+                  for _ in range(60):
+                      t_ = read_obj(transform_of(cur))
+                      x_ += t_.m_LocalPosition.x
+                      z_ += t_.m_LocalPosition.z
+                      fo = deref(t_.m_Father)
+                      if fo is None:
+                          break
+                      cur = deref(read_obj(fo).m_GameObject)
+                      if cur is None:
+                          break
+                  return round(z_, 1), round(x_, 1)
+              places = [g_ for g_ in walk(go_ch_long) if name_of(g_) == 'blocker_w_coins_group_place']
+              print('emplacements blocker_w_coins_group_place dans le chunk : %d' % len(places))
+              if not places:
+                  die('aucun emplacement trouve')
+              src_g = find_go(0, 'blocker_w_coins_group')
+              kids_g = children_of(src_g)
+              kid_of = {}
+              for kind_ in set(ORDER):
+                  ks_ = [k_ for k_ in kids_g if any(name_of(c_) == 'blocker_%s_group_place' % kind_ for c_ in children_of(k_))]
+                  if len(ks_) != 1:
+                      die('sous-groupe %s : %d trouve(s) (1 attendu)' % (kind_, len(ks_)))
+                  kid_of[kind_] = ks_[0]
+                  try:
+                      tt_k = ks_[0].read_typetree()
+                      if not tt_k.get('m_IsActive', 1):
+                          tt_k['m_IsActive'] = 1
+                          ks_[0].save_typetree(tt_k)
+                  except SystemExit:
+                      raise
+                  except Exception as e_:
+                      print('  (m_IsActive non lu : %r)' % (e_,))
+              src_mbs = [o_ for tn_, o_ in comp_list(read_obj(src_g)) if tn_ == 'MonoBehaviour']
+              src_ids = {src_g.path_id: 'GO', transform_of(src_g).path_id: 'Transform'}
+              for o_ in src_mbs:
+                  src_ids[o_.path_id] = 'MB'
+              print('  prefab source : pathID %d, ids %s' % (src_g.path_id, src_ids))
+              order = sorted(places, key=lambda p_: (world_xz(p_), p_.path_id))
+              total_hits = 0
+              for i_, p_ in enumerate(order):
+                  kind_ = ORDER[i_ % len(ORDER)]
+                  kid_ = kid_of[kind_]
+                  mbs_p = [o_ for tn_, o_ in comp_list(read_obj(p_)) if tn_ == 'MonoBehaviour']
+                  hits_p = 0
+                  for mbp in mbs_p:
+                      rawp = bytearray(mbp.get_raw_data())
+                      if i_ == 0:
+                          print('  dump emplacement 1 (MB pathID %d, %d octets) : %s' % (mbp.path_id, len(rawp), bytes(rawp[:200]).hex(' ')))
+                      changed = False
+                      for q in range(0, len(rawp) - 11, 4):
+                          f_, pid_ = struct.unpack_from('<iq', rawp, q)
+                          if f_ != 0 or pid_ not in src_ids:
+                              continue
+                          typ_ = src_ids[pid_]
+                          if typ_ == 'GO':
+                              new_pid = kid_.path_id
+                          elif typ_ == 'Transform':
+                              new_pid = transform_of(kid_).path_id
+                          else:
+                              scr_old = bytes(objs[pid_].get_raw_data())[16:28]
+                              cm_ = [o_ for tn_, o_ in comp_list(read_obj(kid_)) if tn_ == 'MonoBehaviour' and bytes(o_.get_raw_data())[16:28] == scr_old]
+                              if len(cm_) != 1:
+                                  die('emplacement %d : le sous-groupe %s n\'a pas le meme script que le prefab (%d)' % (i_ + 1, kind_, len(cm_)))
+                              new_pid = cm_[0].path_id
+                          struct.pack_into('<q', rawp, q + 4, new_pid)
+                          changed = True
+                          hits_p += 1
+                          print('  emplacement %d : reference %s %d -> %d (%s)' % (i_ + 1, typ_, pid_, new_pid, kind_))
+                      if changed:
+                          set_raw(mbp, bytes(rawp))
+                  if hits_p == 0:
+                      die('emplacement %d : aucune reference vers blocker_w_coins_group dans ses scripts (voir le dump ci-dessus). Envoie-moi ces lignes.' % (i_ + 1))
+                  total_hits += hits_p
+                  print('  emplacement %d (z,x=%s) : %s' % (i_ + 1, world_xz(p_), kind_))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
