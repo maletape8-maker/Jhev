@@ -34,7 +34,7 @@ on:
         description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
         default: false
       longueur:
-        description: "Longueur de la section en unites (auto = 1260 pour epic, 900 pour barriere_trains, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        description: "Longueur de la section en unites (auto = 1260 pour epic, 1500 pour barriere_trains, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
         required: false
         default: "auto"
       intercalaire_chunk:
@@ -235,7 +235,7 @@ jobs:
               'epic': (0, 'CHUNK?routeChunk_default_epic'),
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
-              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_b-s-b'),
+              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
@@ -536,6 +536,35 @@ jobs:
               keep_only(rc, {'3'}, 'short_1_track > random_coins')
               one(rc, '3', 'short_1_track > random_coins')
               pruned_chunks.append(go_ch_t1)
+          if 'bsb' in SEL[CHOICE]:
+              print('chunk s-b-s-b : ajout d une barriere simple (jump) au milieu, collee aux 2 trains du debut')
+              go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_s-b-s-b')
+              go_tut = find_go(0, 'routeChunk_default_tutorial')
+              obst_t = one(go_tut, 'obstacles', 'tutorial')
+              cand_j = [c_ for c_ in children_of(obst_t) if name_of(c_) == 'blocker_jump_group_place']
+              if not cand_j:
+                  die('tutorial : blocker_jump_group_place introuvable')
+              go_bar = cand_j[0]
+              tf_bar = transform_of(go_bar)
+              tf_obst = transform_of(obst_t)
+              tf_ch = transform_of(go_ch_b)
+              # 1) detacher du tutorial (sans supprimer l objet)
+              ent_t = pending.setdefault(tf_obst.path_id, [tf_obst, set()])
+              ent_t[1].add(tf_bar.path_id)
+              # 2) rattacher au chunk s-b-s-b, en x=0 z=0 (colle aux fronts des 2 trains, juste avant les pieces du milieu)
+              try:
+                  t_ch = tf_ch.read_typetree()
+                  t_ch['m_Children'].append({'m_FileID': 0, 'm_PathID': tf_bar.path_id})
+                  tf_ch.save_typetree(t_ch)
+                  t_bar = tf_bar.read_typetree()
+                  t_bar['m_Father'] = {'m_FileID': 0, 'm_PathID': tf_ch.path_id}
+                  t_bar['m_LocalPosition'] = {'x': 0.0, 'y': 0.0, 'z': 0.0}
+                  tf_bar.save_typetree(t_bar)
+              except SystemExit:
+                  raise
+              except Exception as e_:
+                  die('rattachement de la barriere impossible (%r)' % (e_,))
+              print('  barriere jump (pathID %d) : tutorial -> s-b-s-b, x=0 z=0' % go_bar.path_id)
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -553,6 +582,29 @@ jobs:
           new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
           print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
           set_raw(mb, new_raw)
+          if 'bsb' in SEL[CHOICE]:
+              mb_c = mono_of(go_ch_b)
+              raw_c = bytes(mb_c.get_raw_data())
+              cands_c = find_track_list(raw_c, ids)
+              if len(cands_c) != 1:
+                  die('s-b-s-b : liste _trackObjects non retrouvee (%s)' % (cands_c,))
+              q0 = cands_c[0]
+              n0 = struct.unpack_from('<i', raw_c, q0)[0]
+              types_c = {objs[struct.unpack_from('<iq', raw_c, q0 + 4 + 12 * k_)[1]].type.name for k_ in range(n0)}
+              if len(types_c) != 1:
+                  die('s-b-s-b : _trackObjects de types mixtes %s' % sorted(types_c))
+              t0 = types_c.pop()
+              if t0 == 'GameObject':
+                  new_pid = go_bar.path_id
+              elif t0 == 'Transform':
+                  new_pid = tf_bar.path_id
+              elif t0 == 'MonoBehaviour':
+                  new_pid = mono_of(go_bar).path_id
+              else:
+                  die('s-b-s-b : type inattendu dans _trackObjects : %s' % t0)
+              new_c = raw_c[:q0] + w_i32(n0 + 1) + raw_c[q0 + 4:q0 + 4 + 12 * n0] + w_pptr((0, new_pid)) + raw_c[q0 + 4 + 12 * n0:]
+              set_raw(mb_c, new_c)
+              print('  s-b-s-b _trackObjects (%s) : %d -> %d' % (t0, n0, n0 + 1))
           for go_pc in pruned_chunks:
               mb_e = mono_of(go_pc)
               raw_e = mb_e.get_raw_data()
@@ -577,7 +629,7 @@ jobs:
               print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
               pl = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
               if pl in ('', 'auto'):
-                  L_new = 1260 if 'epic' in name_of(go_t) else (900 if ('3_tracks_b-s-b' in name_of(go_t) or LIBRE) else 0)
+                  L_new = 1260 if 'epic' in name_of(go_t) else (1500 if ('3_tracks_s-b-s-b' in name_of(go_t) or LIBRE) else 0)
               else:
                   try:
                       L_new = int(pl)
