@@ -230,7 +230,7 @@ jobs:
               'epic': (0, 'CHUNK?routeChunk_default_epic'),
               'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
               'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
-              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-s'),
+              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_b-s-b'),
           }
           CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
           FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
@@ -526,27 +526,6 @@ jobs:
               keep_only(rc, {'3'}, 'short_1_track > random_coins')
               one(rc, '3', 'short_1_track > random_coins')
               pruned_chunks.append(go_ch_t1)
-          if 'bsb' in SEL[CHOICE]:
-              print('chunk 4_units_3_tracks_s-s : barriere au milieu devant un train a gauche et a droite, puis pieces')
-              go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_s-s')
-              keep_where(go_ch_b, lambda n_, x_, z_:
-                         (n_ == 'trains_3_group_place' and z_ == 180 and x_ in (-20, 20))
-                         or (n_ == 'blocker_group_place' and x_ == 0 and z_ == 270)
-                         or (n_ == 'Coins (Line)' and x_ == 0 and z_ == 165)
-                         or n_ == 'PickupSpawnPoint(Easy)', 's-s', 5)
-              # la barriere du milieu passe de z=270 a z=150 (juste devant les trains, qui commencent a z=180)
-              cand_b = [c_ for c_ in children_of(go_ch_b) if name_of(c_) == 'blocker_group_place' and pos_xz(c_) == (0, 270)]
-              if len(cand_b) != 1:
-                  die('s-s : barriere du milieu trouvee %d fois (1 attendue)' % len(cand_b))
-              tb = transform_of(cand_b[0])
-              rawb = bytearray(tb.get_raw_data())
-              x_old, z_old = struct.unpack_from('<ff', rawb, 28)[0], struct.unpack_from('<f', rawb, 36)[0]
-              if round(x_old) != 0 or round(z_old) != 270:
-                  die('s-s : position de la barriere inattendue (x=%.1f z=%.1f)' % (x_old, z_old))
-              struct.pack_into('<f', rawb, 36, 150.0)
-              tb.set_raw_data(bytes(rawb))
-              print('  barriere du milieu : z 270 -> 150')
-              pruned_chunks.append(go_ch_b)
           flush_detach()
           print('  %d objets a supprimer au total' % len(dead))
           # ---------- 2) donnees des scripts ----------
@@ -588,7 +567,7 @@ jobs:
               print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
               pl = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
               if pl in ('', 'auto'):
-                  L_new = 1260 if 'epic' in name_of(go_t) else (900 if '3_tracks_s-s' in name_of(go_t) else 0)
+                  L_new = 1260 if 'epic' in name_of(go_t) else (900 if '3_tracks_b-s-b' in name_of(go_t) else 0)
               else:
                   try:
                       L_new = int(pl)
