@@ -1,4 +1,4 @@
-name: Mods IPA (patterns en boucle + barrieres alternees + menu Debug)
+name: Mods IPA (patterns en boucle + groupe de barrieres unique + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ on:
           - groupe_unique_roll
           - groupe_unique_jump
           - groupe_unique_standard
-          - groupe_alterne
+          - alterne_couloirs
         default: epic_seulement
       intercalaire:
         type: boolean
@@ -56,10 +56,6 @@ on:
         description: "Pour tester un chunk precis : ecris son nom sans le prefixe routeChunk_default_ (ex: 4_units_3_tracks_s-b-s-b). Vide = on utilise chunk_choice"
         required: false
         default: ""
-      ordre_alterne:
-        description: "Pour groupe_alterne : type de barriere de chaque nouvelle ligne d obstacles, dans l ordre (roll, jump, standard), repete en boucle"
-        required: false
-        default: "roll,standard,jump"
       unlock_debug:
         description: "Debloquer le menu Debug du jeu"
         type: boolean
@@ -113,7 +109,6 @@ jobs:
           CHUNK_LIBRE: ${{ inputs.chunk_libre }}
           GROUND_VARIANTS: ${{ inputs.variantes_sol }}
           FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
-          ORDRE_ALTERNE: ${{ inputs.ordre_alterne }}
         run: |
           pip install UnityPy
           cat > training.py <<'PYEOF'
@@ -267,7 +262,7 @@ jobs:
               'groupe_unique_roll': ['bonus_short'],
               'groupe_unique_jump': ['bonus_short'],
               'groupe_unique_standard': ['bonus_short'],
-              'groupe_alterne': ['bonus_short'],
+              'alterne_couloirs': ['bonus_short'],
           }
           LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
           if LIBRE:
@@ -280,14 +275,10 @@ jobs:
           print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
           UNIQUE_KIND = CHOICE[len('groupe_unique_'):] if CHOICE.startswith('groupe_unique_') else ''
           BARRIER = UNIQUE_KIND
-          ALTERNE = (CHOICE == 'groupe_alterne')
-          ORDER = [k_.strip() for k_ in os.environ.get('ORDRE_ALTERNE', 'roll,standard,jump').split(',') if k_.strip()]
+          ALTERNE = (CHOICE == 'alterne_couloirs')
           if ALTERNE:
-              FILLER = 'bonus_short'
               BARRIER = 'alterne'
-              if not ORDER or any(k_ not in ('roll', 'jump', 'standard') for k_ in ORDER):
-                  die('ordre_alterne invalide : %s (valeurs : roll, jump, standard)' % ORDER)
-          if UNIQUE_KIND:
+          if UNIQUE_KIND or ALTERNE:
               FILLER = 'bonus_short'
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
@@ -624,114 +615,79 @@ jobs:
                   die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
               reader.set_raw_data(data)
           ids = set(objs.keys())
+          # ---------- alterne_couloirs : chaque emplacement pointe vers un sous-groupe different ----------
+          PLACE_PATCHES = []
           if ALTERNE:
-              # Dans le chunk, 3 "blocker_w_coins_group_place" sont des emplacements : le jeu y fait apparaitre le prefab
-              # blocker_w_coins_group (1 seul, partage) qui tire un de ses 3 sous-groupes au hasard.
-              # Ici on re-pointe chaque emplacement directement vers SON sous-groupe (roll / jump / standard), dans l'ordre.
-              def walk(go_r):
-                  for c_ in children_of(go_r):
-                      if c_.path_id in dead:
-                          continue
-                      yield c_
-                      for d_ in walk(c_):
-                          yield d_
-              def world_xz(go_r):
-                  x_ = z_ = 0.0
-                  cur = go_r
-                  for _ in range(60):
-                      t_ = read_obj(transform_of(cur))
-                      x_ += t_.m_LocalPosition.x
-                      z_ += t_.m_LocalPosition.z
-                      fo = deref(t_.m_Father)
-                      if fo is None:
-                          break
-                      cur = deref(read_obj(fo).m_GameObject)
-                      if cur is None:
-                          break
-                  return round(z_, 1), round(x_, 1)
-              places = [g_ for g_ in walk(go_ch_long) if name_of(g_) == 'blocker_w_coins_group_place']
-              print('emplacements blocker_w_coins_group_place dans le chunk : %d' % len(places))
-              if not places:
-                  die('aucun emplacement trouve')
+              ORDER = ['roll', 'jump', 'standard']
               src_g = find_go(0, 'blocker_w_coins_group')
-              kids_g = children_of(src_g)
-              kid_of = {}
-              for kind_ in set(ORDER):
-                  ks_ = [k_ for k_ in kids_g if any(name_of(c_) == 'blocker_%s_group_place' % kind_ for c_ in children_of(k_))]
-                  if len(ks_) != 1:
-                      die('sous-groupe %s : %d trouve(s) (1 attendu)' % (kind_, len(ks_)))
-                  kid_of[kind_] = ks_[0]
+              src_tf_id = transform_of(src_g).path_id
+              sub_tf = {}
+              sub_go = {}
+              for k_ in children_of(src_g):
+                  for c_ in children_of(k_):
+                      m_ = re.match(r'blocker_(.+)_group_place$', name_of(c_))
+                      if m_:
+                          sub_tf[m_.group(1)] = transform_of(k_).path_id
+                          sub_go[m_.group(1)] = k_
+              print('blocker_w_coins_group (Transform %d) : sous-groupes par type : %s' % (src_tf_id, sub_tf))
+              for t_ in ORDER:
+                  if t_ not in sub_tf:
+                      die('type %s absent des sous-groupes (%s)' % (t_, sorted(sub_tf)))
+              for t_ in ORDER:
                   try:
-                      tt_k = ks_[0].read_typetree()
-                      if not tt_k.get('m_IsActive', 1):
-                          tt_k['m_IsActive'] = 1
-                          ks_[0].save_typetree(tt_k)
+                      tt_s = sub_go[t_].read_typetree()
+                      if not tt_s.get('m_IsActive', 1):
+                          tt_s['m_IsActive'] = 1
+                          sub_go[t_].save_typetree(tt_s)
+                          print('  sous-groupe %s etait inactif : active' % t_)
                   except SystemExit:
                       raise
                   except Exception as e_:
-                      print('  (m_IsActive non lu : %r)' % (e_,))
-              src_mbs = [o_ for tn_, o_ in comp_list(read_obj(src_g)) if tn_ == 'MonoBehaviour']
-              src_ids = {src_g.path_id: 'GO', transform_of(src_g).path_id: 'Transform'}
-              for o_ in src_mbs:
-                  src_ids[o_.path_id] = 'MB'
-              print('  prefab source : pathID %d, ids %s' % (src_g.path_id, src_ids))
-              def parent_go(go_r):
-                  t_ = read_obj(transform_of(go_r))
-                  fo = deref(t_.m_Father)
-                  return deref(read_obj(fo).m_GameObject) if fo is not None else None
-              def row_of(go_r):
-                  cur = go_r
-                  for _ in range(30):
-                      cur = parent_go(cur)
-                      if cur is None:
-                          break
-                      if name_of(cur) == 'ground':
-                          return cur
-                  die('emplacement sans ancetre "ground"')
+                      print('  (m_IsActive %s non lu : %r)' % (t_, e_))
+              places = []
+              def walk_places(go, ax, az):
+                  for c_ in children_of(go):
+                      x_, z_ = pos_xz(c_)
+                      if name_of(c_) == 'blocker_w_coins_group_place':
+                          places.append((az + z_, ax + x_, c_))
+                      else:
+                          walk_places(c_, ax + x_, az + z_)
+              rnd_p = one(go_ch_long, 'random', FILLER)
+              gr_p = one(rnd_p, 'ground_run', FILLER + ' > random')
+              for g_ in children_of(gr_p):
+                  if name_of(g_) != 'ground':
+                      continue
+                  gx, gz = pos_xz(g_)
+                  for v_ in GV:
+                      vg = one(g_, v_, FILLER + ' > ground')
+                      vx, vz = pos_xz(vg)
+                      walk_places(vg, gx + vx, gz + vz)
+              if not places:
+                  die('aucun blocker_w_coins_group_place dans le chunk')
+              print('emplacements blocker_w_coins_group_place : %d' % len(places))
               rows = {}
-              for p_ in places:
-                  r_ = row_of(p_)
-                  rows.setdefault(r_.path_id, (r_, []))[1].append(p_)
-              row_list = sorted(rows.values(), key=lambda t_: (world_xz(t_[0]), t_[0].path_id))
-              print('  lignes d obstacles (ground) : %d, emplacements par ligne : %s' % (len(row_list), [len(t_[1]) for t_ in row_list]))
-              print('  types par ligne : %s' % [ORDER[k_ % len(ORDER)] for k_ in range(len(row_list))])
-              order = [(i_, p_) for i_, (r_, ps_) in enumerate(row_list) for p_ in ps_]
-              total_hits = 0
-              for i_, p_ in order:
-                  kind_ = ORDER[i_ % len(ORDER)]
-                  kid_ = kid_of[kind_]
-                  mbs_p = [o_ for tn_, o_ in comp_list(read_obj(p_)) if tn_ == 'MonoBehaviour']
-                  hits_p = 0
-                  for mbp in mbs_p:
-                      rawp = bytearray(mbp.get_raw_data())
-                      if i_ == 0:
-                          print('  dump emplacement 1 (MB pathID %d, %d octets) : %s' % (mbp.path_id, len(rawp), bytes(rawp[:200]).hex(' ')))
-                      changed = False
-                      for q in range(0, len(rawp) - 11, 4):
-                          f_, pid_ = struct.unpack_from('<iq', rawp, q)
-                          if f_ != 0 or pid_ not in src_ids:
+              for z_, x_, go_p in places:
+                  rows.setdefault(z_, []).append((x_, go_p))
+              for r_i, z_ in enumerate(sorted(rows)):
+                  lane = sorted(rows[z_], key=lambda e: e[0])
+                  for l_i, (x_, go_p) in enumerate(lane):
+                      t_ = ORDER[(l_i + r_i) % 3]
+                      hits = []
+                      for tn_, o_ in comp_list(read_obj(go_p)):
+                          if tn_ != 'MonoBehaviour':
                               continue
-                          typ_ = src_ids[pid_]
-                          if typ_ == 'GO':
-                              new_pid = kid_.path_id
-                          elif typ_ == 'Transform':
-                              new_pid = transform_of(kid_).path_id
-                          else:
-                              scr_old = bytes(objs[pid_].get_raw_data())[16:28]
-                              cm_ = [o_ for tn_, o_ in comp_list(read_obj(kid_)) if tn_ == 'MonoBehaviour' and bytes(o_.get_raw_data())[16:28] == scr_old]
-                              if len(cm_) != 1:
-                                  die('emplacement %d : le sous-groupe %s n\'a pas le meme script que le prefab (%d)' % (i_ + 1, kind_, len(cm_)))
-                              new_pid = cm_[0].path_id
-                          struct.pack_into('<q', rawp, q + 4, new_pid)
-                          changed = True
-                          hits_p += 1
-                          print('  emplacement %d : reference %s %d -> %d (%s)' % (i_ + 1, typ_, pid_, new_pid, kind_))
-                      if changed:
-                          set_raw(mbp, bytes(rawp))
-                  if hits_p == 0:
-                      die('emplacement %d : aucune reference vers blocker_w_coins_group dans ses scripts (voir le dump ci-dessus). Envoie-moi ces lignes.' % (i_ + 1))
-                  total_hits += hits_p
-                  print('  emplacement %d (z,x=%s) : %s' % (i_ + 1, world_xz(p_), kind_))
+                          raw_p = bytes(o_.get_raw_data())
+                          for q_ in range(28, len(raw_p) - 11, 4):
+                              f_, pid_ = struct.unpack_from('<iq', raw_p, q_)
+                              if f_ == 0 and pid_ == src_tf_id:
+                                  hits.append((o_, raw_p, q_))
+                      if len(hits) != 1:
+                          die('emplacement z=%d x=%d : %d reference(s) vers blocker_w_coins_group (1 attendue)' % (z_, x_, len(hits)))
+                      o_, raw_p, q_ = hits[0]
+                      new_p = raw_p[:q_ + 4] + struct.pack('<q', sub_tf[t_]) + raw_p[q_ + 12:]
+                      set_raw(o_, new_p)
+                      PLACE_PATCHES.append((o_.path_id, q_, sub_tf[t_]))
+                      print('  ligne %d, couloir x=%d (MB %d, offset %d) : Transform %d -> %d (%s)' % (r_i + 1, x_, o_.path_id, q_, src_tf_id, sub_tf[t_], t_))
           # chunk bonus_long : _trackObjects
           mb = mono_of(go_ch_long)
           raw = mb.get_raw_data()
@@ -888,6 +844,14 @@ jobs:
               die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - len(dead)))
           print('controle : relecture OK, %d objets' % len(af2.objects))
           objs = af2.objects
+          if PLACE_PATCHES:
+              for pid_v, q_v, want_v in PLACE_PATCHES:
+                  raw_v = bytes(objs[pid_v].get_raw_data())
+                  got_v = struct.unpack_from('<iq', raw_v, q_v)
+                  ok_v = (got_v == (0, want_v))
+                  print('  verif emplacement MB %d : Transform %d (attendu %d) %s' % (pid_v, got_v[1], want_v, 'OK' if ok_v else 'ECHEC'))
+                  if not ok_v:
+                      die('verification : la reference n\'a pas ete ecrite')
           def show(go_reader, d=0, maxd=4):
               print('    ' * d + '- ' + name_of(go_reader))
               if d < maxd:
