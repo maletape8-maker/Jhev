@@ -1,4 +1,4 @@
-name: Contenu des barrieres (diagnostic, ne modifie rien)
+name: Mods IPA (patterns en boucle + menu Debug)
 on:
   workflow_dispatch:
     inputs:
@@ -10,16 +10,58 @@ on:
         description: "Tag d'une Release de ce depot qui contient l'IPA (marche meme en prive)"
         required: false
         default: ""
-      name_filter:
-        description: "Garder les chunks dont le nom contient ce mot (vide = tous, plus long)"
+      training_map:
+        description: "Pattern train_tops_moving (ou autre, voir chunk_choice) en boucle (avec bonus_long entre)"
+        type: boolean
+        default: true
+      chunk_choice:
+        description: "Quel pattern mettre en boucle (pour tester un par un)"
+        type: choice
+        options:
+          - epic_seulement
+          - barriere_trains
+          - ramp2_puis_obstacles
+          - ramp2_seulement
+          - track1_seulement
+          - ramp2_et_track1
+          - moving_seulement
+          - moving_et_multiple
+          - multiple_seulement
+          - combined_seulement
+        default: epic_seulement
+      intercalaire:
+        type: boolean
+        description: "Mettre un chunk bonus_long (pieces) entre chaque pattern. Decoche = le pattern revient tout de suite, 100% du temps"
+        default: false
+      longueur:
+        description: "Longueur de la section en unites (auto = 1260 pour epic, 1500 pour barriere_trains, sinon inchangee). Plus petit = le pattern suivant arrive plus vite. 0 = ne pas toucher"
+        required: false
+        default: "auto"
+      intercalaire_chunk:
+        description: "Chunk mis entre les patterns (si intercalaire coche ou choix ramp2_puis_obstacles)"
+        type: choice
+        options:
+          - bonus_short
+          - bonus_long
+        default: bonus_short
+      variantes_sol:
+        description: "Variante(s) du sol gardee(s) dans l'intercalaire. auto = 2 pour bonus_short (rangee d'obstacles), 1,3,4 pour bonus_long"
+        required: false
+        default: "auto"
+      chunk_libre:
+        description: "Pour tester un chunk precis : ecris son nom sans le prefixe routeChunk_default_ (ex: 4_units_3_tracks_s-b-s-b). Vide = on utilise chunk_choice"
         required: false
         default: ""
+      unlock_debug:
+        description: "Debloquer le menu Debug du jeu"
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
-  tree:
+  patch:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: Recuperer l'IPA
         env:
@@ -54,20 +96,174 @@ jobs:
             echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip)."
             exit 1
           fi
-      - name: Contenu des barrieres
+      - name: Pattern en boucle (train_tops_moving_multiple + bonus_long)
+        if: ${{ inputs.training_map }}
         env:
-          NAME_FILTER: ${{ inputs.name_filter }}
+          CHUNK_CHOICE: ${{ inputs.chunk_choice }}
+          WITH_FILLER: ${{ inputs.intercalaire }}
+          PATTERN_LENGTH: ${{ inputs.longueur }}
+          CHUNK_LIBRE: ${{ inputs.chunk_libre }}
+          GROUND_VARIANTS: ${{ inputs.variantes_sol }}
+          FILLER_CHUNK: ${{ inputs.intercalaire_chunk }}
         run: |
           pip install UnityPy
-          mkdir -p out
-          cat > tree.py <<'PYEOF'
-          import UnityPy, zipfile, os, re, sys, struct
-          FILT = os.environ.get('NAME_FILTER', '').strip().lower()
-          KEYS = ('train', 'coin', 'ramp')
-          def fatal(msg):
-              sys.exit('ERREUR : ' + msg)
+          cat > training.py <<'PYEOF'
+          import struct
+          def align4(n):
+              return (n + 3) & ~3
+          class R:
+              def __init__(self, b, p=0):
+                  self.b = b
+                  self.p = p
+              def i32(self):
+                  v = struct.unpack_from('<i', self.b, self.p)[0]
+                  self.p += 4
+                  return v
+              def i64(self):
+                  v = struct.unpack_from('<q', self.b, self.p)[0]
+                  self.p += 8
+                  return v
+              def pptr(self):
+                  f = self.i32()
+                  pid = self.i64()
+                  return (f, pid)
+              def string(self):
+                  n = self.i32()
+                  s = bytes(self.b[self.p:self.p + n])
+                  self.p += align4(n)
+                  return s
+          def w_i32(v): return struct.pack('<i', v)
+          def w_pptr(pp): return struct.pack('<iq', pp[0], pp[1])
+          def w_string(s): return w_i32(len(s)) + s + b'\0' * (align4(len(s)) - len(s))
+          def parse_header(b):
+              r = R(b, 0)
+              go = r.pptr()
+              r.p += 4
+              script = r.pptr()
+              name = r.string()
+              return go, script, name, r.p
+          # ---------- RouteChunk : liste _trackObjects retrouvee par validation ----------
+          def find_track_list(b, valid_ids):
+              b = bytes(b)
+              found = []
+              for q in range(32, len(b) - 16, 4):
+                  n = struct.unpack_from('<i', b, q)[0]
+                  if n < 1 or n > 2000 or q + 4 + 12 * n > len(b):
+                      continue
+                  ok = True
+                  for k in range(n):
+                      f, pid = struct.unpack_from('<iq', b, q + 4 + 12 * k)
+                      if f != 0 or pid not in valid_ids:
+                          ok = False
+                          break
+                  if ok:
+                      found.append(q)
+              return found
+          def rewrite_track_list(b, q, keep):
+              b = bytes(b)
+              n = struct.unpack_from('<i', b, q)[0]
+              entries = [struct.unpack_from('<iq', b, q + 4 + 12 * k) for k in range(n)]
+              kept = [e for e in entries if keep(e[1])]
+              new = b[:q] + w_i32(len(kept)) + b''.join(w_pptr(e) for e in kept) + b[q + 4 + 12 * n:]
+              return new, n, len(kept)
+          # ---------- RouteSectionGroup ----------
+          def parse_group(b):
+              go, script, name, p = parse_header(b)
+              r = R(b, p)
+              n = r.i32()
+              items = []
+              for _ in range(n):
+                  nm = r.string(); wt = r.i32(); pp = r.pptr()
+                  items.append((nm, wt, pp))
+              if r.p != len(b):
+                  raise ValueError('RouteSectionGroup : %d octets lus sur %d' % (r.p, len(b)))
+              return bytes(b[:p]), items
+          def build_group(head, items):
+              out = [head, w_i32(len(items))]
+              for nm, wt, pp in items:
+                  out += [w_string(nm), w_i32(wt), w_pptr(pp)]
+              return b''.join(out)
+          # ---------- DefaultRoute ----------
+          def patch_default_route(b, group_pptrs):
+              b = bytes(b)
+              if len(b) != 228:
+                  raise ValueError('DefaultRoute : taille %d (attendu 228)' % len(b))
+              g = lambda off: struct.unpack_from('<i', b, off)[0]
+              if not (g(44) == 1 and g(64) == 0 and g(68) == 5 and g(132) == 0):
+                  raise ValueError('DefaultRoute : structure inattendue')
+              old_dist = g(136)
+              new = b[:68] + w_i32(len(group_pptrs)) + b''.join(w_pptr(p) for p in group_pptrs) + b[132:136] + w_i32(0) + b[140:]
+              return new, old_dist, [struct.unpack_from('<iq', b, 72 + 12 * k) for k in range(5)]
+          # ---------- RouteSection ----------
+          def patch_section(b):
+              b = bytearray(b)
+              if len(b) not in (160, 176):
+                  raise ValueError('RouteSection : taille %d (attendu 160 ou 176)' % len(b))
+              old = struct.unpack_from('<i', b, 32)[0]
+              struct.pack_into('<i', b, 32, 50)
+              return bytes(b), old
+          def open_section(b):
+              # section cible : _zMinimum = 50 (offset 32) et _zMaximumActive = false (octet 36)
+              b = bytearray(b)
+              if len(b) < 48:
+                  raise ValueError('RouteSection cible : taille %d trop petite' % len(b))
+              old_z = struct.unpack_from('<i', b, 32)[0]
+              old_active = b[36]
+              if old_z < 0 or old_z > 1000000 or old_active not in (0, 1):
+                  raise ValueError('RouteSection cible : valeurs inattendues (zMinimum=%d, zMaximumActive=%d)' % (old_z, old_active))
+              struct.pack_into('<i', b, 32, 50)
+              b[36] = 0
+              return bytes(b), old_z, old_active
+          def set_length(b, L):
+              # les 2 derniers entiers de la section = longueur (540, 1080, 1260, 1440, 1800 selon les sections)
+              b = bytearray(b)
+              if len(b) < 48:
+                  raise ValueError('section trop petite')
+              a, c = struct.unpack_from('<ii', b, len(b) - 8)
+              if a != c or a < 100 or a > 20000:
+                  raise ValueError('longueur inattendue (%d, %d)' % (a, c))
+              struct.pack_into('<ii', b, len(b) - 8, L, L)
+              return bytes(b), a
+          # ===================== Pattern en boucle =====================
+          import UnityPy, zipfile, os, re, sys
+          sys.stderr = sys.stdout
           def die(msg):
-              raise RuntimeError(msg)
+              sys.exit('ERREUR training map : ' + msg + '\nRien n\'est modifie : relance avec un autre lien ou previens-moi avec cette ligne.')
+          ALL_T = {
+              'multiple': (6181, 'route_section_default_train_tops_moving_multiple'),
+              'moving': (6179, 'route_section_default_train_tops_moving'),
+              'combined': (0, 'route_section_default_train_tops_moving_combined'),
+              'epic': (0, 'CHUNK?routeChunk_default_epic'),
+              'ramp2': (0, 'CHUNK?routeChunk_default_ramp_2'),
+              'track1': (0, 'CHUNK?routeChunk_default_short_1_track'),
+              'bsb': (0, 'CHUNK?routeChunk_default_4_units_3_tracks_s-b-s-b'),
+          }
+          CHOICE = os.environ.get('CHUNK_CHOICE', 'epic_seulement')
+          FILLER = os.environ.get('FILLER_CHUNK', 'bonus_short')
+          FILLER_IDS = {'bonus_short': (6426, 7854), 'bonus_long': (5537, 6206)}
+          if FILLER not in FILLER_IDS:
+              die('intercalaire_chunk inconnu : %s' % FILLER)
+          SEL = {
+              'epic_seulement': ['epic'],
+              'ramp2_puis_obstacles': ['ramp2'],
+              'barriere_trains': ['bsb'],
+              'ramp2_seulement': ['ramp2'],
+              'track1_seulement': ['track1'],
+              'ramp2_et_track1': ['ramp2', 'track1'],
+              'moving_seulement': ['moving'],
+              'multiple_seulement': ['multiple'],
+              'combined_seulement': ['combined'],
+              'moving_et_multiple': ['multiple', 'moving'],
+          }
+          LIBRE = os.environ.get('CHUNK_LIBRE', '').strip()
+          if LIBRE:
+              ALL_T['libre'] = (0, 'CHUNK?routeChunk_default_' + LIBRE)
+              SEL['libre'] = ['libre']
+              CHOICE = 'libre'
+          if CHOICE not in SEL:
+              die('chunk_choice inconnu : %s' % CHOICE)
+          TARGETS = [ALL_T[k] for k in SEL[CHOICE]]
+          print('choix :', CHOICE, '->', [t[1] for t in TARGETS])
           z = zipfile.ZipFile('game.ipa')
           plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
           base = plist[:-len('Info.plist')]
@@ -75,11 +271,14 @@ jobs:
           member_direct = base + 'Data/resources.assets'
           member_bundle = base + 'Data/data.unity3d'
           if member_direct in names:
-              member, in_bundle = member_direct, False
+              member = member_direct
+              in_bundle = False
           elif member_bundle in names:
-              member, in_bundle = member_bundle, True
+              member = member_bundle
+              in_bundle = True
           else:
-              fatal('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
+              die('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
+          print('mode :', 'resources.assets DANS data.unity3d' if in_bundle else 'resources.assets direct')
           os.makedirs('tm', exist_ok=True)
           z.extract(member, 'tm')
           path = os.path.join('tm', member)
@@ -87,9 +286,11 @@ jobs:
               cands = [a for a in (getattr(env_, 'assets', None) or []) if hasattr(a, 'objects')]
               if not in_bundle:
                   return cands[0] if cands else getattr(env_, 'file', None)
+              print('  fichiers dans data.unity3d :', [str(getattr(a, 'name', '?')) for a in cands])
               for a in cands:
                   if str(getattr(a, 'name', '') or '').endswith('resources.assets'):
                       return a
+              # secours : le fichier qui contient l'objet DefaultRoute (pathID 9417)
               for a in cands:
                   try:
                       r = a.objects.get(9417)
@@ -101,9 +302,13 @@ jobs:
           env = UnityPy.load(path)
           af = pick_resources(env)
           if af is None or not hasattr(af, 'objects'):
-              fatal('resources.assets introuvable / illisible')
+              die('resources.assets introuvable / illisible' + (' dans data.unity3d' if in_bundle else ''))
+          bundle = getattr(env, 'file', None)
+          if in_bundle and (bundle is None or not hasattr(bundle, 'save')):
+              die('data.unity3d ouvert mais pas comme bundle (impossible de le reecrire)')
           objs = af.objects
-          print('resources.assets :', len(objs), 'objets')
+          n_before = len(objs)
+          print('resources.assets :', n_before, 'objets')
           def deref(pp):
               for nm in ('deref', 'get_obj'):
                   f = getattr(pp, nm, None)
@@ -150,69 +355,485 @@ jobs:
                       die('enfant illisible')
                   res.append(cgo)
               return res
-          # ---------- contenu des barrieres (blocker_group_place) ----------
-          def describe(o):
-              try:
-                  r = o.read()
-                  t = o.type.name
-                  if t == 'GameObject':
-                      return 'GameObject "%s"' % r.m_Name
-                  if t == 'MonoScript':
-                      return 'MonoScript %s' % getattr(r, 'm_ClassName', '?')
-                  if t == 'Transform':
-                      g = deref(r.m_GameObject)
-                      return 'Transform de "%s"' % (g.read().m_Name if g is not None else '?')
-                  if t == 'MonoBehaviour':
-                      g = deref(r.m_GameObject)
-                      return 'MonoBehaviour de "%s"' % (g.read().m_Name if g is not None else '?')
-                  return t + ' ' + str(getattr(r, 'm_Name', ''))
-              except Exception as e:
-                  return o.type.name + ' (illisible)'
-          def script_name(m):
-              try:
-                  r = m.read()
-                  sc = deref(r.m_Script)
-                  return sc.read().m_ClassName if sc is not None else '?'
-              except Exception:
-                  return '?'
-          out_lines = []
-          CHUNKS = ('routeChunk_default_2_tracks_start', 'routeChunk_default_4_units_3_tracks_s-b-s-b', 'routeChunk_default_short_2_tracks_end')
-          for cn in CHUNKS:
-              try:
-                  go_c = find_go(0, cn)
-              except SystemExit:
-                  out_lines.append('### %s introuvable' % cn)
-                  continue
-              out_lines.append('##### %s' % cn)
-              for bgo in children_of(go_c):
-                  if 'blocker' not in name_of(bgo).lower():
+          def mono_of(go_reader):
+              mbs = [o for tname, o in comp_list(read_obj(go_reader)) if tname == 'MonoBehaviour']
+              if len(mbs) != 1:
+                  die('%s : %d MonoBehaviour (1 attendu)' % (name_of(go_reader), len(mbs)))
+              return mbs[0]
+          def find_go(pid, name):
+              r = objs.get(pid)
+              if r is not None and r.type.name == 'GameObject' and name_of(r) == name:
+                  return r
+              for p, o in objs.items():
+                  if o.type.name == 'GameObject':
+                      try:
+                          if o.peek_name() == name:
+                              return o
+                      except Exception:
+                          pass
+              die('objet %s introuvable' % name)
+          # objets : DefaultRoute, groupe special, section bonus_long (intercalaire), chunk bonus_long, section cible
+          def resolve_section(chunk_name):
+              # la section qui pointe vers le chunk donne
+              go_c = find_go(0, chunk_name)
+              chunk_monos = {o.path_id for tname, o in comp_list(read_obj(go_c)) if tname == 'MonoBehaviour'}
+              hits = []
+              for pid_s, o_s in objs.items():
+                  if o_s.type.name != 'GameObject':
                       continue
-                  out_lines.append('=== %s (pathID %d) position %s' % (name_of(bgo), bgo.path_id, read_obj(transform_of(bgo)).m_LocalPosition))
-                  # enfants Transform du GO ?
-                  kids = children_of(bgo)
-                  out_lines.append('  enfants : %s' % [name_of(k) for k in kids])
-                  for tn, o in comp_list(read_obj(bgo)):
-                      if tn != 'MonoBehaviour':
-                          out_lines.append('  - composant %s' % tn)
+                  try:
+                      nm_s = o_s.peek_name()
+                  except Exception:
+                      continue
+                  if not re.match(r'(?i)route_?section', nm_s) or re.match(r'(?i)route_?section_?group', nm_s):
+                      continue
+                  try:
+                      ms = [c for tname, c in comp_list(read_obj(o_s)) if tname == 'MonoBehaviour']
+                      if len(ms) != 1:
                           continue
-                      raw = bytes(o.get_raw_data())
-                      out_lines.append('  - MonoBehaviour pathID %d, script %s, %d octets' % (o.path_id, script_name(o), len(raw)))
-                      for q in range(0, len(raw) - 11, 4):
-                          f = struct.unpack_from('<i', raw, q)[0]
-                          pid = struct.unpack_from('<q', raw, q + 4)[0]
-                          if f == 0 and pid in objs and pid != o.path_id and pid != bgo.path_id:
-                              out_lines.append('      +%3d -> pointe vers %d : %s' % (q, pid, describe(objs[pid])))
-                      ints = [struct.unpack_from('<i', raw, q)[0] for q in range(0, min(len(raw), 160) - 3, 4)]
-                      out_lines.append('      ints : %s' % ints)
-                  out_lines.append('')
-          os.makedirs('out', exist_ok=True)
-          with open('out/blocker_info.txt', 'w', encoding='utf-8') as w:
-              w.write('\n'.join(out_lines) + '\n')
-          print('ecrit : out/blocker_info.txt,', len(out_lines), 'lignes')
+                      raw_s = ms[0].get_raw_data()
+                  except Exception:
+                      continue
+                  for q in range(32, len(raw_s) - 11, 4):
+                      if struct.unpack_from('<i', raw_s, q)[0] == 0 and struct.unpack_from('<q', raw_s, q + 4)[0] in chunk_monos:
+                          hits.append((pid_s, nm_s))
+                          break
+              print('  sections qui utilisent le chunk', chunk_name, ':', hits)
+              if len(hits) != 1:
+                  die('chunk %s : %d section(s) trouvee(s) (1 attendue) : %s' % (chunk_name, len(hits), [h[1] for h in hits]))
+              return hits[0]
+          TARGETS = [resolve_section(nm_[6:]) if nm_.startswith('CHUNK?') else (pid_, nm_) for pid_, nm_ in TARGETS]
+          go_route = find_go(9417, 'DefaultRoute')
+          go_special = find_go(7679, 'route_section_group_default_special')
+          go_sec_long = find_go(FILLER_IDS[FILLER][0], 'routeSection_default_' + FILLER)
+          go_ch_long = find_go(FILLER_IDS[FILLER][1], 'routeChunk_default_' + FILLER)
+          go_targets = [find_go(pid_, nm_) for pid_, nm_ in TARGETS]
+          # ---------- 0) retrouver l'entree de la section cible dans son groupe d'origine ----------
+          mb_special = mono_of(go_special)
+          special_raw = mb_special.get_raw_data()
+          _, special_script, _, _ = parse_header(special_raw)
+          target_names = {nm_.encode(): nm_ for _, nm_ in TARGETS}
+          found_items = {}
+          for pid, o in objs.items():
+              if o.type.name != 'MonoBehaviour':
+                  continue
+              try:
+                  raw = o.get_raw_data()
+                  go_p, script, nm, p = parse_header(raw)
+                  if script != special_script:
+                      continue
+                  head_g, items_g = parse_group(raw)
+              except Exception:
+                  continue
+              for it in items_g:
+                  if it[0] in target_names and it[0] not in found_items:
+                      found_items[it[0]] = (pid, it)
+          for nm_b in target_names:
+              if nm_b not in found_items:
+                  die('la section %s n\'est dans aucun groupe de sections' % target_names[nm_b])
+          print('  sections cibles trouvees dans les groupes :', {target_names[k]: v[0] for k, v in found_items.items()})
+          target_items = [found_items[nm_.encode()][1] for _, nm_ in TARGETS]
+          # ---------- 1) arbre du chunk bonus_long : suppression des enfants ----------
+          dead = set()
+          def collect(go_reader):
+              dead.add(go_reader.path_id)
+              for tname, o in comp_list(read_obj(go_reader)):
+                  dead.add(o.path_id)
+              for c in children_of(go_reader):
+                  collect(c)
+          pending = {}
+          def remove(parent, child, label):
+              print('  suppression :', label, '(pathID %d)' % child.path_id)
+              collect(child)
+              ptr = transform_of(parent)
+              ent = pending.setdefault(ptr.path_id, [ptr, set()])
+              ent[1].add(transform_of(child).path_id)
+          def flush_detach():
+              # un seul read/save par Transform parent (sinon la 2e ecriture ecrase la 1re)
+              for tpid, (ptr, cids) in pending.items():
+                  try:
+                      tree = ptr.read_typetree()
+                      before = len(tree['m_Children'])
+                      tree['m_Children'] = [c for c in tree['m_Children'] if c['m_PathID'] not in cids]
+                      if len(tree['m_Children']) != before - len(cids):
+                          die('enfants non retires du Transform %d' % tpid)
+                      ptr.save_typetree(tree)
+                  except SystemExit:
+                      raise
+                  except Exception:
+                      t = read_obj(ptr)
+                      before = len(t.m_Children)
+                      t.m_Children = [c for c in t.m_Children if deref(c).path_id not in cids]
+                      if len(t.m_Children) != before - len(cids):
+                          die('enfants non retires du Transform %d (methode 2)' % tpid)
+                      t.save()
+          def one(go, name, label):
+              c = [k for k in children_of(go) if name_of(k) == name]
+              if len(c) != 1:
+                  die('%s : "%s" trouve %d fois (1 attendu)' % (label, name, len(c)))
+              return c[0]
+          def keep_only(go, names, label):
+              kept = []
+              for c in children_of(go):
+                  if name_of(c) in names:
+                      kept.append(c)
+                  else:
+                      remove(go, c, '%s > %s' % (label, name_of(c)))
+              if not kept:
+                  die('%s : plus aucun enfant (%s)' % (label, sorted(names)))
+              return kept
+          def pos_xz(go):
+              p = read_obj(transform_of(go)).m_LocalPosition
+              return int(round(p.x)), int(round(p.z))
+          def keep_where(go, pred, label, expected):
+              kept = 0
+              for c in children_of(go):
+                  x_, z_ = pos_xz(c)
+                  if pred(name_of(c), x_, z_):
+                      kept += 1
+                  else:
+                      remove(go, c, '%s > %s (x=%d z=%d)' % (label, name_of(c), x_, z_))
+              if kept != expected:
+                  die('%s : %d element(s) gardes (%d attendus)' % (label, kept, expected))
+          GVS = os.environ.get('GROUND_VARIANTS', 'auto').strip().lower()
+          if GVS in ('', 'auto'):
+              GVS = '2' if FILLER == 'bonus_short' else '1,3,4'
+          GV = [v_.strip() for v_ in GVS.split(',') if v_.strip()]
+          if not GV:
+              die('variantes_sol vide')
+          print('variantes du sol gardees :', GV)
+          def ground_chunk(go, label):
+              # chunk : que random > ground_run > ground > 2
+              keep_only(go, {'random'}, label)
+              rnd = one(go, 'random', label)
+              keep_only(rnd, {'ground_run'}, label + ' > random')
+              gr = one(rnd, 'ground_run', label + ' > random')
+              n = 0
+              for g in children_of(gr):
+                  if name_of(g) != 'ground':
+                      continue
+                  n += 1
+                  for v_ in GV:
+                      one(g, v_, label + ' > ground')
+                  keep_only(g, set(GV), label + ' > ground')
+              if n == 0:
+                  die(label + ' : aucun "ground"')
+              print('  %s : %d "ground" traites' % (label, n))
+          print('chunk', FILLER)
+          ground_chunk(go_ch_long, FILLER)
+          pruned_chunks = []
+          if 'epic' in SEL[CHOICE]:
+              print('chunk epic : on ne garde que roofRun (plus de groundRun)')
+              go_ch_epic = find_go(0, 'routeChunk_default_epic')
+              rnd_e = one(go_ch_epic, 'Randomizer', 'epic')
+              keep_only(rnd_e, {'roofRun'}, 'epic > Randomizer')
+              one(rnd_e, 'roofRun', 'epic > Randomizer')
+              pruned_chunks.append(go_ch_epic)
+          if 'track1' in SEL[CHOICE]:
+              print('chunk short_1_track : pieces en 3 lignes seulement')
+              go_ch_t1 = find_go(0, 'routeChunk_default_short_1_track')
+              node1 = one(go_ch_t1, '1', 'short_1_track')
+              rc = one(node1, 'random_coins', 'short_1_track > 1')
+              keep_only(rc, {'3'}, 'short_1_track > random_coins')
+              one(rc, '3', 'short_1_track > random_coins')
+              pruned_chunks.append(go_ch_t1)
+          if 'bsb' in SEL[CHOICE]:
+              print('chunk s-b-s-b : ajout d une barriere au milieu, collee aux 2 trains du debut')
+              go_ch_b = find_go(0, 'routeChunk_default_4_units_3_tracks_s-b-s-b')
+              go_tut = find_go(0, 'routeChunk_default_2_tracks_start')
+              obst_t = go_tut
+              cand_j = [c_ for c_ in children_of(obst_t) if name_of(c_) == 'blocker_group_place']
+              if len(cand_j) != 1:
+                  die('2_tracks_start : blocker_group_place trouve %d fois (1 attendu)' % len(cand_j))
+              go_bar = cand_j[0]
+              n_monos_bar = len([1 for tn_, o_ in comp_list(read_obj(go_bar)) if tn_ == 'MonoBehaviour'])
+              print('  barriere source : %d MonoBehaviour' % n_monos_bar)
+              tf_bar = transform_of(go_bar)
+              tf_obst = transform_of(obst_t)
+              tf_ch = transform_of(go_ch_b)
+              # 1) detacher du tutorial (sans supprimer l objet)
+              ent_t = pending.setdefault(tf_obst.path_id, [tf_obst, set()])
+              ent_t[1].add(tf_bar.path_id)
+              # 2) rattacher au chunk s-b-s-b, en x=0 z=0 (colle aux fronts des 2 trains, juste avant les pieces du milieu)
+              try:
+                  t_ch = tf_ch.read_typetree()
+                  t_ch['m_Children'].append({'m_FileID': 0, 'm_PathID': tf_bar.path_id})
+                  tf_ch.save_typetree(t_ch)
+                  t_bar = tf_bar.read_typetree()
+                  t_bar['m_Father'] = {'m_FileID': 0, 'm_PathID': tf_ch.path_id}
+                  t_bar['m_LocalPosition'] = {'x': 0.0, 'y': 0.0, 'z': 0.0}
+                  tf_bar.save_typetree(t_bar)
+              except SystemExit:
+                  raise
+              except Exception as e_:
+                  die('rattachement de la barriere impossible (%r)' % (e_,))
+              print('  barriere (pathID %d) : 2_tracks_start -> s-b-s-b, x=0 z=0' % go_bar.path_id)
+          flush_detach()
+          print('  %d objets a supprimer au total' % len(dead))
+          # ---------- 2) donnees des scripts ----------
+          def set_raw(reader, data):
+              if not hasattr(reader, 'set_raw_data'):
+                  die('cette version de UnityPy ne sait pas ecrire les donnees brutes')
+              reader.set_raw_data(data)
+          ids = set(objs.keys())
+          # chunk bonus_long : _trackObjects
+          mb = mono_of(go_ch_long)
+          raw = mb.get_raw_data()
+          cands = find_track_list(raw, ids)
+          if len(cands) != 1:
+              die('bonus_long : liste _trackObjects non retrouvee (%s)' % (cands,))
+          new_raw, n_old, n_new = rewrite_track_list(raw, cands[0], lambda pid: pid not in dead)
+          print('  bonus_long _trackObjects : %d -> %d' % (n_old, n_new))
+          set_raw(mb, new_raw)
+          if 'bsb' in SEL[CHOICE]:
+              mb_c = mono_of(go_ch_b)
+              raw_c = bytes(mb_c.get_raw_data())
+              cands_c = find_track_list(raw_c, ids)
+              child_set = set()
+              for c_ in children_of(go_ch_b):
+                  if c_.path_id == go_bar.path_id:
+                      continue
+                  child_set.add(c_.path_id)
+                  child_set.add(transform_of(c_).path_id)
+                  for tn_, o_ in comp_list(read_obj(c_)):
+                      child_set.add(o_.path_id)
+              info_c = []
+              for q0 in cands_c:
+                  n0 = struct.unpack_from('<i', raw_c, q0)[0]
+                  pids_c = [struct.unpack_from('<iq', raw_c, q0 + 4 + 12 * k_)[1] for k_ in range(n0)]
+                  ov = sum(1 for p_ in pids_c if p_ in child_set)
+                  tys = sorted({objs[p_].type.name for p_ in pids_c})
+                  print('  candidat liste @%d : n=%d, recouvrement avec les enfants=%d, types=%s' % (q0, n0, ov, tys))
+                  info_c.append((ov, n0, q0, pids_c))
+              if not info_c:
+                  die('s-b-s-b : aucune liste _trackObjects trouvee')
+              best_c = max(info_c, key=lambda i_: (i_[0], i_[1]))
+              if best_c[0] == 0:
+                  die('s-b-s-b : aucune liste ne recouvre les enfants du chunk')
+              q0, n0, pids_c = best_c[2], best_c[1], best_c[3]
+              ov_types = {objs[p_].type.name for p_ in pids_c if p_ in child_set}
+              if len(ov_types) != 1:
+                  die('s-b-s-b : _trackObjects de types mixtes %s' % sorted(ov_types))
+              t0 = ov_types.pop()
+              if t0 == 'GameObject':
+                  new_pid = go_bar.path_id
+              elif t0 == 'Transform':
+                  new_pid = tf_bar.path_id
+              elif t0 == 'MonoBehaviour':
+                  # chaque barriere a plusieurs MonoBehaviour : on prend celui du meme script que ceux deja listes pour les autres barrieres
+                  listed_scripts = set()
+                  for c_ in children_of(go_ch_b):
+                      if c_.path_id == go_bar.path_id or name_of(c_) != 'blocker_group_place':
+                          continue
+                      for tn_, o_ in comp_list(read_obj(c_)):
+                          if tn_ == 'MonoBehaviour' and o_.path_id in pids_c:
+                              listed_scripts.add(struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16))
+                  print('  scripts listes pour les barrieres :', sorted(listed_scripts))
+                  if len(listed_scripts) != 1:
+                      die('s-b-s-b : %d script(s) distinct(s) pour les barrieres deja listees (1 attendu)' % len(listed_scripts))
+                  cands_m = [o_ for tn_, o_ in comp_list(read_obj(go_bar))
+                             if tn_ == 'MonoBehaviour' and struct.unpack_from('<iq', bytes(o_.get_raw_data()), 16) in listed_scripts]
+                  if len(cands_m) != 1:
+                      die('s-b-s-b : %d MonoBehaviour de la nouvelle barriere avec ce script (1 attendu)' % len(cands_m))
+                  new_pid = cands_m[0].path_id
+              else:
+                  die('s-b-s-b : type inattendu dans _trackObjects : %s' % t0)
+              new_c = raw_c[:q0] + w_i32(n0 + 1) + raw_c[q0 + 4:q0 + 4 + 12 * n0] + w_pptr((0, new_pid)) + raw_c[q0 + 4 + 12 * n0:]
+              set_raw(mb_c, new_c)
+              print('  s-b-s-b _trackObjects (%s) : %d -> %d' % (t0, n0, n0 + 1))
+          for go_pc in pruned_chunks:
+              mb_e = mono_of(go_pc)
+              raw_e = mb_e.get_raw_data()
+              cands_e = find_track_list(raw_e, ids)
+              if len(cands_e) != 1:
+                  die('%s : liste _trackObjects non retrouvee (%s)' % (name_of(go_pc), cands_e))
+              new_raw_e, n_old_e, n_new_e = rewrite_track_list(raw_e, cands_e[0], lambda pid: pid not in dead)
+              print('  %s _trackObjects : %d -> %d' % (name_of(go_pc), n_old_e, n_new_e))
+              set_raw(mb_e, new_raw_e)
+          # section bonus_long : _zMinimum = 50
+          mb = mono_of(go_sec_long)
+          new_raw, old_z = patch_section(mb.get_raw_data())
+          print('  section bonus_long _zMinimum : %d -> 50' % old_z)
+          set_raw(mb, new_raw)
+          # sections cibles : _zMinimum = 50, _zMaximumActive = false
+          for go_t in go_targets:
+              mb = mono_of(go_t)
+              try:
+                  new_raw, old_z, old_active = open_section(mb.get_raw_data())
+              except ValueError as e:
+                  die(str(e))
+              print('  section %s _zMinimum : %d -> 50, _zMaximumActive : %d -> 0' % (name_of(go_t), old_z, old_active))
+              pl = os.environ.get('PATTERN_LENGTH', 'auto').strip().lower()
+              if pl in ('', 'auto'):
+                  L_new = 1260 if 'epic' in name_of(go_t) else (1500 if ('3_tracks_s-b-s-b' in name_of(go_t) or LIBRE) else 0)
+              else:
+                  try:
+                      L_new = int(pl)
+                  except ValueError:
+                      die('longueur doit etre un nombre ou auto')
+              print('  section %s longueur actuelle : %d' % (name_of(go_t), struct.unpack_from('<i', new_raw, len(new_raw) - 8)[0]))
+              if L_new > 0:
+                  try:
+                      new_raw, old_len = set_length(new_raw, L_new)
+                  except ValueError as e:
+                      die('longueur de section : %s' % e)
+                  print('  section %s longueur : %d -> %d' % (name_of(go_t), old_len, L_new))
+              set_raw(mb, new_raw)
+          # groupe special : seulement [section cible, bonus_long], meme poids
+          head_s, items_s = parse_group(special_raw)
+          filler = [it for it in items_s if it[0] == ('routeSection_default_' + FILLER).encode()]
+          if len(filler) != 1:
+              die('groupe special : %s trouve %d fois (%s)' % (FILLER, len(filler), [i[0] for i in items_s]))
+          w = filler[0][1] if filler[0][1] > 0 else 1
+          if CHOICE == 'ramp2_puis_obstacles' or os.environ.get('WITH_FILLER', 'false') == 'true':
+              new_items = [(it_[0], w, it_[2]) for it_ in target_items] + [filler[0]]
+          else:
+              new_items = [(it_[0], w, it_[2]) for it_ in target_items]
+          print('  groupe special : %d sections -> %d (cibles + bonus_long, poids %d)' % (len(items_s), len(new_items), w))
+          set_raw(mb_special, build_group(head_s, new_items))
+          # DefaultRoute : _midSectionPrefabs = groupe special uniquement, distance 0
+          mb_route = mono_of(go_route)
+          route_groups = [(0, mb_special.path_id)]
+          new_raw, old_dist, old_groups = patch_default_route(mb_route.get_raw_data(), route_groups)
+          old_ids = [g[1] for g in old_groups]
+          if mb_special.path_id not in old_ids:
+              die('le groupe special est absent de la route par defaut (%s)' % old_ids)
+          print('  route : %d groupes -> special, distance %d -> 0' % (len(old_groups), old_dist))
+          set_raw(mb_route, new_raw)
+          # ---------- 3) suppression des objets et sauvegarde ----------
+          protected = {mono_of(g).path_id for g in [go_route, go_special, go_sec_long, go_ch_long] + go_targets}
+          if dead & protected:
+              die('un objet protege est dans la liste a supprimer')
+          for pid in dead:
+              if pid not in objs:
+                  die('objet %d deja absent' % pid)
+              del objs[pid]
+          if in_bundle:
+              try:
+                  data = bundle.save(packer='original')
+              except Exception as e:
+                  print('  packer original refuse (%r), essai lz4' % (e,))
+                  data = bundle.save(packer='lz4')
+          else:
+              data = af.save()
+          data = bytes(data)
+          orig_size = os.path.getsize(path)
+          print('resources.assets : %d -> %d octets' % (orig_size, len(data)))
+          if len(data) < orig_size * 0.5 or len(data) > orig_size * (4.0 if in_bundle else 1.5):
+              die('taille du fichier resultat anormale')
+          out_path = os.path.join('tm', 'resources_new.assets')
+          open(out_path, 'wb').write(data)
+          # ---------- 4) relecture de controle ----------
+          env2 = UnityPy.load(out_path)
+          af2 = pick_resources(env2)
+          if af2 is None:
+              die('controle : resources.assets introuvable dans le fichier regenere')
+          if len(af2.objects) != n_before - len(dead):
+              die('controle : %d objets au lieu de %d' % (len(af2.objects), n_before - len(dead)))
+          print('controle : relecture OK, %d objets' % len(af2.objects))
+          objs = af2.objects
+          def show(go_reader, d=0, maxd=4):
+              print('    ' * d + '- ' + name_of(go_reader))
+              if d < maxd:
+                  for c in children_of(go_reader):
+                      show(c, d + 1, maxd)
+          show(objs[go_ch_long.path_id], 0, 5)
+          for go_pc in pruned_chunks:
+              show(objs[go_pc.path_id], 0, 5)
+          # ---------- 5) reconstruction de l'IPA ----------
+          with zipfile.ZipFile('game_tm.ipa', 'w') as zo:
+              for item in z.infolist():
+                  content = data if item.filename == member else z.read(item)
+                  zo.writestr(item, content, compress_type=zipfile.ZIP_DEFLATED)
+          z.close()
+          os.replace('game_tm.ipa', 'game.ipa')
+          print('game.ipa mis a jour : pattern en boucle applique.')
           PYEOF
-          python3 -u tree.py
-          ls -la out
+          python3 -u training.py
+      - name: Debloquer le menu Debug
+        if: ${{ inputs.unlock_debug }}
+        run: |
+          cat > debug_patch.py <<'PYEOF'
+          # ===== Debloquer le menu Debug : DebugSettings.get_IsAllowed -> true (ARM64) =====
+          import zipfile, struct, re, os, sys, plistlib
+          def die(msg):
+              sys.exit('ERREUR debug : ' + msg + '\nRien n\'est modifie.')
+          RVA = 0x341068                       # DebugSettings.get_IsAllowed (dump.cs)
+          NEW = bytes([0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6])   # mov w0,#1 ; ret
+          z = zipfile.ZipFile('game.ipa')
+          plist_name = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
+          base = plist_name[:-len('Info.plist')]
+          exe = plistlib.loads(z.read(plist_name))['CFBundleExecutable']
+          member = base + exe
+          data = bytearray(z.read(member))
+          print('binaire :', member, len(data), 'octets')
+          # --- tranche arm64 (fat ou thin) ---
+          magic = struct.unpack_from('>I', data, 0)[0]
+          slice_off = 0
+          if magic in (0xCAFEBABE, 0xCAFEBABF):
+              n = struct.unpack_from('>I', data, 4)[0]
+              found = None
+              for i in range(n):
+                  if magic == 0xCAFEBABE:
+                      cpu, sub, off, size, al = struct.unpack_from('>iiIII', data, 8 + 20 * i)
+                  else:
+                      cpu, sub, off, size, al, _r = struct.unpack_from('>iiQQII', data, 8 + 32 * i)
+                  if cpu == 0x0100000C:
+                      found = off
+              if found is None:
+                  die('pas de tranche arm64')
+              slice_off = found
+          if struct.unpack_from('<I', data, slice_off)[0] != 0xFEEDFACF:
+              die('ce n\'est pas un Mach-O 64 bits')
+          ncmds = struct.unpack_from('<I', data, slice_off + 16)[0]
+          # --- segments + chiffrement ---
+          segs = []
+          p = slice_off + 32
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', data, p)
+              if cmd == 0x19:
+                  name = bytes(data[p + 8:p + 24]).split(b'\0')[0].decode()
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', data, p + 24)
+                  segs.append((name, vmaddr, vmsize, fileoff, filesize))
+              elif cmd == 0x2C:
+                  cryptid = struct.unpack_from('<I', data, p + 16)[0]
+                  if cryptid != 0:
+                      die('binaire chiffre (FairPlay) : utilise un IPA decrypte')
+              p += size
+          text = [s for s in segs if s[0] == '__TEXT']
+          if not text:
+              die('segment __TEXT introuvable')
+          va = text[0][1] + RVA
+          print('VA cible : 0x%X' % va)
+          off = None
+          for name, vmaddr, vmsize, fileoff, filesize in segs:
+              if vmaddr <= va < vmaddr + filesize:
+                  off = slice_off + fileoff + (va - vmaddr)
+                  print('segment', name, '-> offset fichier 0x%X' % off)
+          if off is None or off % 4 != 0 or off + len(NEW) > len(data):
+              die('adresse hors du binaire ou non alignee (%s)' % off)
+          if text[0][4] < 0xF20000:
+              die('__TEXT trop petit (%d) : ce n\'est pas le binaire IL2CPP' % text[0][4])
+          old = bytes(data[off:off + len(NEW)])
+          print('octets d\'origine :', old.hex(' '))
+          if old == NEW:
+              print('deja patche : rien a faire')
+              sys.exit(0)
+          if old == b'\0' * len(NEW):
+              die('octets nuls a cet endroit : mauvaise adresse')
+          data[off:off + len(NEW)] = NEW
+          print('octets patches    :', NEW.hex(' '))
+          # --- reconstruction de l'IPA ---
+          with zipfile.ZipFile('game_dbg.ipa', 'w') as zo:
+              for item in z.infolist():
+                  content = bytes(data) if item.filename == member else z.read(item)
+                  zo.writestr(item, content, compress_type=zipfile.ZIP_DEFLATED)
+          z.close()
+          os.replace('game_dbg.ipa', 'game.ipa')
+          print('game.ipa mis a jour : menu Debug debloque.')
+          PYEOF
+          python3 -u debug_patch.py
       - uses: actions/upload-artifact@v5
         with:
-          name: blocker-info
-          path: out/blocker_info.txt
+          name: game-modded
+          path: game.ipa
